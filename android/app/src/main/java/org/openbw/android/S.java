@@ -1063,6 +1063,12 @@ final class S {
         p("Animuotas vanduo", "Animated water");
         p("Vanduo raibuliuoja ir blizga kaip SC:R. Tik HD2 ir FULL HD.",
           "Water ripples and glints as in SC:R. HD2 and FULL HD only.");
+        p("HD augmenija", "HD foliage");
+        p("Akmenys, kaulai, įtrūkimai ir žolė ant reljefo. Tik HD2 ir FULL HD.",
+          "Rocks, bones, cracks and grass on the terrain. HD2 and FULL HD only.");
+        p("Reljefo apšvietimas", "Terrain relief lighting");
+        p("Reljefas gauna šviesą ir blyksnius. Tik HD2 ir FULL HD.",
+          "The terrain gets light and glints. HD2 and FULL HD only.");
         p("SC:R žaidimo šriftas", "SC:R in-game font");
         p("HUD tekstas SC:R šriftu. Tik HD; išdėstymas nekinta.", "HUD text in the SC:R font. HD only; the layout stays the same.");
         p("Dinaminės šviesos", "Dynamic lights");

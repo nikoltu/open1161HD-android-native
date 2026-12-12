@@ -221,6 +221,11 @@ struct sync_server_asio_socket {
 		if (--c->async_count == 0) async_release(c);
 	}
 	
+	bool send_pending() const {
+		for (auto& c : clients) if (!c.is_dead && !c.send_queue.empty()) return true;
+		return false;
+	}
+
 	template<typename duration_T, typename callback_F>
 	void set_timeout(duration_T&& duration, callback_F&& callback) {
 		timer.expires_from_now(duration);

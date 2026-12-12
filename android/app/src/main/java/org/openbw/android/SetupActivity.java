@@ -5264,7 +5264,7 @@ public class SetupActivity extends Activity {
                             .remove("gfxTier").remove("emissiveGlow").remove("shadowSoft").remove("bloomLevel")
                             .remove("sharpenFilter").remove("sharpenLevel").remove("gradeLevel")
                             .remove("sunShadow").remove("sunShadowLen").remove("sunShadowSign")
-                            .remove("pointLights").remove("lightStrength").remove("scrFont").remove("hdWater")
+                            .remove("pointLights").remove("lightStrength").remove("scrFont").remove("hdWater").remove("hdFoliage").remove("hdRelief")
                             // interface controls
                             .remove("showFps").remove("showApm").remove("healthBarsAlways").remove("cameraSpeed")
                             .remove("resourceCounts").remove("showSaturation").remove("showZoomButtons").remove("equipGrey")
@@ -5353,6 +5353,12 @@ public class SetupActivity extends Activity {
         if (scr)
             setSwitch(gfx, S.t("Animuotas vanduo"), "hdWater",
                     S.t("Vanduo raibuliuoja ir blizga kaip SC:R. Tik HD2 ir FULL HD."), true);
+        if (scr) {
+            setSwitch(gfx, S.t("HD augmenija"), "hdFoliage",
+                    S.t("Akmenys, kaulai, įtrūkimai ir žolė ant reljefo. Tik HD2 ir FULL HD."), false);
+            setSwitch(gfx, S.t("Reljefo apšvietimas"), "hdRelief",
+                    S.t("Reljefas gauna šviesą ir blyksnius. Tik HD2 ir FULL HD."), false);
+        }
 
         // ---- Valdymas ----
         LinearLayout ctl = settingsSection(S.t("Valdymas"));

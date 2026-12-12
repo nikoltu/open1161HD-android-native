@@ -5,6 +5,7 @@
 #include "actions.h"
 #include "replay.h"
 #include "replay_saver.h"
+#include "turn_lockstep.h"
 
 #include <chrono>
 #include <random>
@@ -45,6 +46,7 @@ struct sync_state {
 	uint64_t host_mod_fp = 0;
 	uint64_t lobby_mod_fp = 0;
 	bool lobby_info_seen = false;
+	bool lobby_refused = false; // host's turn setting differs from ours
 	// Set by the hosting peer: both sides run on_new_client, only the host announces game_info.
 	bool lobby_host = false;
 	bool game_started = false;
@@ -108,6 +110,7 @@ struct sync_state {
 		int picked_race = -1;         // v0.44 chosen race (0/1/2), -1 = random
 		bool game_started = false;
 		bool has_greeted = false;
+		bool gone = false; // turn mode: link dropped, slot kept until its leave action runs from a turn
 		std::chrono::steady_clock::time_point last_synced;
 	};
 
@@ -132,9 +135,34 @@ struct sync_state {
 	int successful_action_count = 0;
 	int failed_action_count = 0;
 	int rejected_action_count = 0;
+	int malformed_message_count = 0;
 	std::array<uint32_t, 4> insync_hash{};
 	uint8_t insync_hash_index = 0;
 
+	// Host-released turns (turn_lockstep.h). Off = the original per-frame lockstep.
+	bool turns_on = false;
+	turns::profile_t turn_prof = turns::lan_profile();
+	turns::turn_host thost{turns::lan_profile()};
+	turns::turn_client tclient{turns::lan_profile()};
+	// sync_frame when turns began; turn frames count from it (sync_frame keeps running through the lobby).
+	int turn_base_frame = 0;
+	const void* host_h = nullptr;
+	int64_t turn_ms = 84;
+	std::vector<turns::lag_t> lags;
+	std::vector<turns::lag_t> lags_sent; // what the host last broadcast (slots and reasons)
+	int64_t lags_sent_ms = 0;
+	int desync_count = 0;
+	int64_t host_last_rx_ms = 0;
+	// Guest: the host link is gone but already-received turns are still being played out.
+	bool host_closing = false;
+	// Turns that reached a guest before its own start_game.
+	std::vector<std::vector<uint8_t>> early_turns;
+	size_t early_turn_bytes = 0;
+	// Guest: when the last turn and the last lag broadcast arrived.
+	int64_t last_turn_rx_ms = 0;
+	int64_t lags_rx_ms = 0;
+	// Guest: the host's leave ran inside execute_scheduled_actions; host_lost() runs after the loop.
+	bool host_lost_pending = false;
 };
 
 struct sync_server_noop {
@@ -147,6 +175,7 @@ struct sync_server_noop {
 	void send_message(const message_t& d, const void* h) {}
 	void allow_send(const void* h, bool allow) {}
 	void kill_client(const void* h) {}
+	bool send_pending() const {return false;}
 	template<typename F>
 	void set_on_kill(const void* h, F&& f) {}
 	template<typename F>
@@ -200,8 +229,20 @@ namespace sync_messages {
 		id_kill_unit,
 		id_remove_unit,
 		id_custom_action,
-		id_set_ready
+		id_set_ready,
+		id_turn_cmd,
+		id_turn,
+		id_turn_ack,
+		id_turn_vote,
+		id_turn_lag,
+		id_turn_state
 	};
+	static_assert((int)id_turn_cmd == (int)turns::msg_cmd, "turn message ids");
+	static_assert((int)id_turn == (int)turns::msg_turn, "turn message ids");
+	static_assert((int)id_turn_ack == (int)turns::msg_ack, "turn message ids");
+	static_assert((int)id_turn_vote == (int)turns::msg_vote, "turn message ids");
+	static_assert((int)id_turn_lag == (int)turns::msg_lag, "turn message ids");
+	static_assert((int)id_turn_state == (int)turns::msg_state, "turn message ids");
 	enum {
 		id_game_started_escape = 0xdc
 	};
@@ -314,6 +355,11 @@ struct sync_functions: action_functions {
 
 	template<typename reader_T>
 	bool schedule_action(sync_state::client_t* client, reader_T&& r) {
+		return schedule_action_at(client, r, (uint8_t)(client->frame + sync_st.latency));
+	}
+
+	template<typename reader_T>
+	bool schedule_action_at(sync_state::client_t* client, reader_T&& r, uint8_t frame) {
 		size_t n = r.left();
 		auto& buffer = client->buffer;
 		auto& buffer_begin = client->buffer_begin;
@@ -321,7 +367,7 @@ struct sync_functions: action_functions {
 		size_t pos = buffer_end;
 		size_t new_end = pos + n;
 		auto grow_buffer = [&]() {
-			const size_t max_size = 1024u * 4 * sync_st.latency;
+			const size_t max_size = 1024u * 4 * (sync_st.turns_on ? sync_st.turn_prof.turn_frames * (sync_st.turn_prof.sync_limit_turns + 1) : sync_st.latency);
 			size_t new_size = buffer.size() + buffer.size() / 2;
 			if (new_size > max_size) new_size = max_size;
 			size_t required_size = n;
@@ -369,7 +415,7 @@ struct sync_functions: action_functions {
 		r.get_bytes(buffer.data() + pos, n);
 		a_string str;
 		for (size_t i = 0; i != n; ++i) str += format("%02x", (buffer.data() + pos)[i]);
-		client->scheduled_actions.push_back({(uint8_t)(client->frame + sync_st.latency), pos, buffer_end});
+		client->scheduled_actions.push_back({frame, pos, buffer_end});
 		return true;
 	}
 
@@ -451,10 +497,14 @@ struct sync_functions: action_functions {
 		sync_state& sync_st;
 		syncer_t(sync_functions& funcs, server_T& server) : funcs(funcs), server(server), st(funcs.st), sync_st(funcs.sync_st) {}
 
-		const uint32_t greeting_value = 0x39e25069;
+		const uint32_t greeting_value = 0x39e2506a; // LAN v2: host-released turns
 
 		void send(const uint8_t* data, size_t size, const void* h = nullptr) {
 			if (size == 0) error("attempt to send no data");
+			if (sync_st.turns_on && sync_st.game_started && !h) {
+				send_turn_cmd(data, size);
+				return;
+			}
 			auto d = server.new_message();
 			d.put(data, size);
 			server.send_message(d, h);
@@ -468,6 +518,9 @@ struct sync_functions: action_functions {
 		void recv(sync_state::client_t* client, reader_T&& r) {
 			auto t = r.tell();
 			int id = r.template get<uint8_t>();
+			if (sync_st.turns_on && client->h && client->h == sync_st.host_h) sync_st.host_last_rx_ms = now_ms();
+			// Without turns, 14-19 are BW action opcodes (alliance, hotkey, ...), not turn messages.
+			if (!sync_st.turns_on && id >= sync_messages::id_turn_cmd && id <= sync_messages::id_turn_state) id = -1;
 			switch (id) {
 			case sync_messages::id_client_frame:
 				client->frame = r.template get<uint8_t>();
@@ -528,8 +581,64 @@ struct sync_functions: action_functions {
 				}
 				break;
 			}
+			case sync_messages::id_turn_cmd:
+				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && !client->gone) {
+					if (!sync_st.thost.on_cmd((uint8_t)client->player_slot, r.ptr, r.left())) ++sync_st.rejected_action_count;
+				}
+				break;
+			case sync_messages::id_turn: {
+				r.seek(t);
+				if (!sync_st.turns_on || sync_st.lobby_host || !client->h || client->h != sync_st.host_h) {
+					kill_client(client);
+					break;
+				}
+				if (!sync_st.game_started) {
+					if (sync_st.early_turns.size() >= (size_t)sync_st.turn_prof.sync_limit_turns + 4 || sync_st.early_turn_bytes + r.left() > 0x10000) {
+						kill_client(client);
+						break;
+					}
+					sync_st.early_turn_bytes += r.left();
+					sync_st.early_turns.emplace_back(r.ptr, r.ptr + r.left());
+					break;
+				}
+				turns::turn_t turn;
+				if (!turns::decode_turn(r.ptr, r.left(), turn) || !guest_turn(turn)) kill_client(client);
+				break;
+			}
+			case sync_messages::id_turn_ack: {
+				r.seek(t);
+				uint32_t turn, hash; uint8_t idx;
+				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && turns::decode_ack(r.ptr, r.left(), turn, idx, hash)) {
+					sync_st.thost.on_ack((uint8_t)client->player_slot, turn, now_ms());
+					// Compare only when this host has already passed the acked frame (and the ring still holds it).
+					int ahead = sync_st.sync_frame - (sync_st.turn_base_frame + (int)(turn + 1) * sync_st.turn_prof.turn_frames);
+					if (idx < sync_st.insync_hash.size() && ahead >= 0 && ahead < 32 * 3 && hash != sync_st.insync_hash[idx]) {
+						++sync_st.desync_count;
+						if (funcs.on_desync) funcs.on_desync(client->player_slot);
+					}
+				}
+				break;
+			}
+			case sync_messages::id_turn_vote:
+				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && r.left() == 1)
+					sync_st.thost.on_vote((uint8_t)client->player_slot, r.template get<uint8_t>());
+				break;
+			case sync_messages::id_turn_lag: {
+				r.seek(t);
+				std::vector<turns::lag_t> lags;
+				if (sync_st.turns_on && !sync_st.lobby_host && client->h && client->h == sync_st.host_h && turns::decode_lag(r.ptr, r.left(), lags)) {
+					sync_st.lags = std::move(lags);
+					sync_st.lags_rx_ms = now_ms();
+				}
+				break;
+			}
+			case sync_messages::id_turn_state:
+				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && r.left() == 1)
+					sync_st.thost.on_state((uint8_t)client->player_slot, r.template get<uint8_t>());
+				break;
 			default:
 				if (!client->has_uid) kill_client(client);
+				else if (sync_st.turns_on && sync_st.game_started) break; // a lobby message that crossed the start
 				else {
 					r.seek(t);
 					funcs.schedule_action(client, r);
@@ -540,6 +649,172 @@ struct sync_functions: action_functions {
 		void recv(sync_state::client_t* client, const uint8_t* data, size_t data_size) {
 			data_loading::data_reader_le r(data, data + data_size);
 			return recv(client, r);
+		}
+
+		static int64_t now_ms() {
+			return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
+		sync_state::client_t* client_for_slot(int slot) {
+			for (auto& c : sync_st.clients) if (c.player_slot == slot) return &c;
+			return nullptr;
+		}
+		template<typename bytes_T>
+		auto make_message(const bytes_T& bytes) {
+			auto d = server.new_message();
+			d.put(bytes.data(), bytes.size());
+			return d;
+		}
+		// A guest refuses a turn starting further ahead than an honest host could release it.
+		bool guest_turn(const turns::turn_t& turn) {
+			if (sync_st.tclient.too_far(turn.index, sync_st.sync_frame - sync_st.turn_base_frame)) return false;
+			if (!on_turn(turn)) return false;
+			sync_st.last_turn_rx_ms = now_ms();
+			return true;
+		}
+		bool client_alive(const sync_state::client_t* client) const {
+			for (auto& c : sync_st.clients) if (&c == client) return true;
+			return false;
+		}
+		// Every peer, the host included, schedules a turn's commands at its first frame in the host's order.
+		bool on_turn(const turns::turn_t& turn) {
+			if (!sync_st.tclient.accept(turn)) return false;
+			uint8_t frame = (uint8_t)(sync_st.turn_base_frame + sync_st.tclient.first_frame(turn.index));
+			for (auto& e : turn.entries) {
+				sync_state::client_t* c = client_for_slot(e.slot);
+				if (!c || e.bytes.empty()) continue;
+				data_loading::data_reader_le r(e.bytes.data(), e.bytes.data() + e.bytes.size());
+				if (!funcs.schedule_action_at(c, r, frame)) {
+					++sync_st.desync_count;
+					if (funcs.on_desync) funcs.on_desync(e.slot);
+				}
+			}
+			return true;
+		}
+		// A local game command in turn mode: the host queues it, a guest sends it to the host.
+		void send_turn_cmd(const uint8_t* data, size_t size) {
+			int slot = sync_st.local_client->player_slot;
+			if (slot == -1) return;
+			if (sync_st.lobby_host) {
+				if (!sync_st.thost.on_cmd((uint8_t)slot, data, size)) ++sync_st.rejected_action_count;
+			} else if (size > turns::max_cmd_bytes) {
+				++sync_st.rejected_action_count;
+			} else if (sync_st.host_h) {
+				auto d = server.new_message();
+				d.template put<uint8_t>(sync_messages::id_turn_cmd);
+				d.put(data, size);
+				server.send_message(d, sync_st.host_h);
+			}
+		}
+		void host_tick() {
+			if (sync_st.host_lost_pending) host_lost();
+			if (sync_st.turns_on && !sync_st.lobby_host && sync_st.game_started) {
+				int64_t now = now_ms();
+				if (sync_st.host_h && sync_st.host_last_rx_ms && now - sync_st.host_last_rx_ms > sync_st.turn_prof.auto_drop_ms)
+					host_link_closing();
+				if (!sync_st.lags.empty() && now - sync_st.lags_rx_ms > 3000) sync_st.lags.clear(); // the host stopped refreshing them
+				if (sync_st.host_closing && sync_st.sync_frame - sync_st.turn_base_frame > sync_st.tclient.allowed_until) {
+					host_lost();
+					return;
+				}
+			}
+			if (!sync_st.turns_on || !sync_st.lobby_host || !sync_st.game_started) return;
+			int64_t now = now_ms();
+			turns::turn_t turn;
+			const int K = sync_st.turn_prof.turn_frames;
+			// The host paces itself like a peer acking its own played turns, so its queue stays bounded.
+			while (sync_st.thost.due(now)
+					&& (int64_t)sync_st.thost.next_turn * K - (sync_st.sync_frame - sync_st.turn_base_frame) <= (int64_t)sync_st.turn_prof.sync_limit_turns * K
+					&& sync_st.thost.release(now, (int)sync_st.turn_ms, turn)) {
+				auto bytes = turns::encode_turn(turn);
+				for (auto& c : sync_st.clients) {
+					if (c.h && !c.gone && &c != sync_st.local_client) server.send_message(make_message(bytes), c.h);
+				}
+				on_turn(turn);
+			}
+			auto lags = sync_st.thost.laggards(now);
+			sync_st.lags = lags;
+			bool changed = lags.size() != sync_st.lags_sent.size();
+			for (size_t i = 0; !changed && i != lags.size(); ++i)
+				changed = lags[i].slot != sync_st.lags_sent[i].slot || lags[i].reason != sync_st.lags_sent[i].reason;
+			if (changed || (!lags.empty() && now - sync_st.lags_sent_ms >= 1000)) {
+				sync_st.lags_sent = lags;
+				sync_st.lags_sent_ms = now;
+				auto bytes = turns::encode_lag(lags);
+				for (auto& c : sync_st.clients) {
+					if (c.h && !c.gone && &c != sync_st.local_client) server.send_message(make_message(bytes), c.h);
+				}
+			}
+			for (auto& l : lags) {
+				if (sync_st.thost.drop_agreed(l.slot, now)) {
+					sync_st.thost.drop(l.slot);
+					// Mark the peer gone and close its link, so a later TCP close cannot queue a second leave.
+					if (auto* c = client_for_slot(l.slot)) {
+						const void* h = c->h;
+						c->h = nullptr;
+						c->gone = true;
+						if (h) server.kill_client(h);
+					}
+					sync_st.thost.on_leave(l.slot, 6);
+					if (funcs.on_drop) funcs.on_drop(l.slot, 6);
+				}
+			}
+		}
+		void guest_after_frame() {
+			if (!sync_st.turns_on || sync_st.lobby_host || !sync_st.game_started || !sync_st.host_h) return;
+			uint32_t played;
+			if (sync_st.tclient.ack_due(sync_st.sync_frame - sync_st.turn_base_frame, played)) {
+				auto bytes = turns::encode_ack(played, sync_st.insync_hash_index, sync_st.insync_hash[sync_st.insync_hash_index]);
+				server.send_message(make_message(bytes), sync_st.host_h);
+			}
+		}
+		bool turn_ready_next() const {
+			return sync_st.sync_frame + 1 - sync_st.turn_base_frame <= sync_st.tclient.allowed_until;
+		}
+		// The host link is gone: host migration is phase 2, so fall back to the old lockstep (the game ends as before).
+		void host_lost() {
+			sync_st.turns_on = false;
+			sync_st.host_closing = false;
+			sync_st.host_lost_pending = false;
+			sync_st.host_h = nullptr;
+			sync_st.lags.clear();
+			// Turn mode stopped sending client frames; the fallback lockstep compares against this.
+			sync_st.local_client->frame = (uint8_t)sync_st.sync_frame;
+			std::vector<sync_state::client_t*> others;
+			for (auto& c : sync_st.clients) if (&c != sync_st.local_client) others.push_back(&c);
+			for (auto* c : others) kill_client(c);
+		}
+		// The host link is gone: keep playing the turns already received (the host's own leave may be in them), then host_lost().
+		void host_link_closing() {
+			if (sync_st.host_closing) return;
+			sync_st.host_closing = true;
+			const void* h = sync_st.host_h;
+			sync_st.host_h = nullptr;
+			for (auto& c : sync_st.clients) if (h && c.h == h) { c.h = nullptr; c.gone = true; }
+			if (h) server.kill_client(h);
+		}
+		// Turn mode: the client's leave action has executed (or its link is gone); remove it.
+		void retire_client(sync_state::client_t* client) {
+			if (client == sync_st.local_client) error("attempt to kill local client");
+			if (!sync_st.lobby_host && client->h && client->h == sync_st.host_h) {
+				client->player_slot = -1; // its leave just ran; host_lost must not run it again
+				sync_st.host_lost_pending = true;
+				return;
+			}
+			if (sync_st.lobby_host && client->player_slot != -1) sync_st.thost.drop((uint8_t)client->player_slot);
+			client->player_slot = -1;
+			if (client->h) server.kill_client(client->h);
+			for (auto i = sync_st.clients.begin(); i != sync_st.clients.end(); ++i) {
+				if (&*i == client) {
+					sync_st.clients.erase(i);
+					break;
+				}
+			}
+		}
+
+		sync_state::client_t* get_host_client() {
+			if (!sync_st.host_h) return nullptr;
+			for (auto& c : sync_st.clients) if (c.h == sync_st.host_h) return &c;
+			return nullptr;
 		}
 
 		void send_greeting(const void* h) {
@@ -564,6 +839,25 @@ struct sync_functions: action_functions {
 		}
 
 		void kill_client(sync_state::client_t* client, bool player_left = false) {
+			if (sync_st.turns_on && sync_st.game_started && client != sync_st.local_client) {
+				if (client->gone) return;
+				if (sync_st.lobby_host) {
+					if (client->player_slot != -1) {
+						// The leave must run from a turn so it lands on the same frame everywhere.
+						const void* h = client->h;
+						client->h = nullptr;
+						client->gone = true;
+						if (h) server.kill_client(h);
+						uint8_t slot = (uint8_t)client->player_slot;
+						sync_st.thost.drop(slot);
+						sync_st.thost.on_leave(slot, 0);
+						return;
+					}
+				} else if (client->h && client->h == sync_st.host_h) {
+					host_link_closing();
+					return;
+				}
+			}
 			if (client->player_slot != -1) {
 				if (sync_st.game_started) {
 					auto w = get_player_left_action(player_left);
@@ -681,14 +975,22 @@ struct sync_functions: action_functions {
 		}
 
 		// Rules only, no client list: the slot snapshot would overwrite slots the joiner is still negotiating (measured: split lobbies).
+		uint8_t turn_tag() const {
+			return sync_st.turns_on ? (sync_st.turn_prof.turn_frames == turns::wan_profile().turn_frames ? 2 : 1) : 0;
+		}
+
 		void send_game_info(const void* h) {
 			dynamic_writer<> w(0x100);
 			w.put<uint8_t>(sync_messages::id_game_info);
 			w.put<uint8_t>(0);
 			w.put<uint32_t>(sync_st.host_qol); // P4: lobby badge on the joiner (after the 0 terminator)
-			if (sync_st.host_mod_fp) {
+			if (sync_st.host_mod_fp || sync_st.turns_on) {
 				w.put<uint32_t>((uint32_t)sync_st.host_mod_fp);
 				w.put<uint32_t>((uint32_t)(sync_st.host_mod_fp >> 32));
+			}
+			if (sync_st.turns_on) { // 'T' + 1 lan / 2 wan; only after a full fp, so the length tells it apart from a bare fp
+				w.put<uint8_t>(0x54);
+				w.put<uint8_t>(turn_tag());
 			}
 			send(w, h);
 		}
@@ -708,16 +1010,22 @@ struct sync_functions: action_functions {
 			server.set_on_message(h, std::bind(&syncer_t::on_message, this, c, std::placeholders::_1, std::placeholders::_2));
 			server.set_on_kill(h, std::bind(&syncer_t::kill_client, this, c, false));
 		}
+		// A malformed message from the network drops that peer (the normal kill path) instead of throwing out of poll.
 		void on_message(sync_state::client_t* client, const void* data, size_t size) {
-			data_loading::data_reader_le r((const uint8_t*)data, (const uint8_t*)data + size);
-			if (!client->has_greeted) {
-				auto v = r.get<uint32_t>();
-				if (v != greeting_value) {
-					kill_client(client);
-				} else client->has_greeted = true;
-				return;
+			try {
+				data_loading::data_reader_le r((const uint8_t*)data, (const uint8_t*)data + size);
+				if (!client->has_greeted) {
+					auto v = r.get<uint32_t>();
+					if (v != greeting_value) {
+						kill_client(client);
+					} else client->has_greeted = true;
+					return;
+				}
+				recv(client, (const uint8_t*)data, size);
+			} catch (const std::exception&) {
+				++sync_st.malformed_message_count;
+				if (client != sync_st.local_client && client_alive(client)) kill_client(client);
 			}
-			recv(client, (const uint8_t*)data, size);
 		}
 		void send_client_frame() {
 			writer<2> w;
@@ -730,6 +1038,7 @@ struct sync_functions: action_functions {
 			for (auto i = sync_st.clients.begin(); i != sync_st.clients.end();) {
 				auto* c = &*i;
 				++i;
+				if (sync_st.turns_on && sync_st.game_started) break;
 				if (now - c->last_synced >= std::chrono::seconds(60)) {
 					if ((int8_t)(sync_st.sync_frame - c->frame) >= (int8_t)sync_st.latency) {
 						kill_client(c);
@@ -811,6 +1120,38 @@ struct sync_functions: action_functions {
 			w.template put<uint8_t>(sync_messages::id_custom_action);
 			w.put_bytes(data, size);
 			send(w);
+		}
+
+		// start_game runs inside process_messages of frame F on every peer, so frame F is the last
+		// one before turn 0; turn 0 schedules F + 1. Per-client "started" markers are implicit here.
+		void start_turns() {
+			sync_st.turn_base_frame = sync_st.sync_frame;
+			auto pending = std::move(sync_st.thost.pending);
+			sync_st.thost = turns::turn_host(sync_st.turn_prof);
+			sync_st.thost.pending = std::move(pending);
+			sync_st.tclient = turns::turn_client(sync_st.turn_prof);
+			sync_st.turn_ms = (int64_t)sync_st.turn_prof.turn_frames * 42;
+			sync_st.lags.clear();
+			sync_st.host_last_rx_ms = now_ms();
+			sync_st.last_turn_rx_ms = now_ms();
+			for (auto& c : sync_st.clients) {
+				c.game_started = true;
+				clear_scheduled_actions(&c);
+			}
+			if (sync_st.lobby_host) {
+				for (auto& c : sync_st.clients)
+					if (&c != sync_st.local_client && c.player_slot != -1) sync_st.thost.add_peer((uint8_t)c.player_slot, now_ms());
+			}
+			auto early = std::move(sync_st.early_turns);
+			sync_st.early_turns.clear();
+			sync_st.early_turn_bytes = 0;
+			for (auto& b : early) {
+				turns::turn_t turn;
+				if (!turns::decode_turn(b.data(), b.size(), turn) || !guest_turn(turn)) {
+					if (auto* h = get_host_client()) kill_client(h);
+					break;
+				}
+			}
 		}
 
 		void start_game(uint32_t seed) {
@@ -897,7 +1238,8 @@ struct sync_functions: action_functions {
 				if ((unsigned)a.player_slot != (unsigned)b.player_slot) return (unsigned)a.player_slot < (unsigned)b.player_slot;
 				return a.uid < b.uid;
 			});
-			send_game_started();
+			if (sync_st.turns_on) start_turns();
+			else send_game_started();
 
 			for (auto* c : ptr(sync_st.clients)) {
 				if (c->player_slot != -1) sync_st.player_names.at(c->player_slot) = c->name;
@@ -947,8 +1289,9 @@ struct sync_functions: action_functions {
 							if (sync_message_id == sync_messages::id_game_started_escape) {
 								if (r.left() == 0) return reject(lan_reject_length, 0xdc);
 								int id = r.template get<uint8_t>();
-								if (id == sync_messages::id_create_unit || id == sync_messages::id_kill_unit || id == sync_messages::id_remove_unit) {
-									return reject(lan_reject_opcode, 0xdc00 | id);
+								if (id == sync_messages::id_create_unit || id == sync_messages::id_kill_unit || id == sync_messages::id_remove_unit
+										|| (sync_st.turns_on && id == sync_messages::id_insync_check)) {
+									return reject(lan_reject_opcode, 0xdc00 | id); // turn mode: hashes travel in acks; a peer must not trigger a kill
 								}
 								if (id == sync_messages::id_insync_check && (r.left() != 5 || r.ptr[0] >= sync_st.insync_hash.size())) {
 									return reject(lan_reject_length, 0xdc00 | id);
@@ -959,6 +1302,7 @@ struct sync_functions: action_functions {
 									uint32_t hash = r.template get<uint32_t>();
 									if (hash != sync_st.insync_hash.at(index)) {
 										this->kill_client(client);
+										return false;
 									}
 									break;
 								}
@@ -984,7 +1328,11 @@ struct sync_functions: action_functions {
 									break;
 								}
 								case sync_messages::id_custom_action: {
-									if (funcs.on_custom_action) funcs.on_custom_action(client->player_slot, r);
+									try {
+										if (funcs.on_custom_action) funcs.on_custom_action(client->player_slot, r);
+									} catch (const std::exception&) {
+										return reject(lan_reject_length, 0xdc00 | id);
+									}
 									break;
 								}
 								}
@@ -1001,7 +1349,10 @@ struct sync_functions: action_functions {
 							}
 							funcs.read_action(client->player_slot, r);
 							if (st.players.at(client->player_slot).controller != player_t::controller_occupied) {
-								if (client != sync_st.local_client) this->kill_client(client);
+								if (client != sync_st.local_client) {
+									if (sync_st.turns_on) this->retire_client(client);
+									else this->kill_client(client);
+								}
 								else this->clear_scheduled_actions(client);
 								return false;
 							}
@@ -1014,8 +1365,10 @@ struct sync_functions: action_functions {
 					}
 					return true;
 				});
+				if (sync_st.host_lost_pending) host_lost();
 			} else {
 				funcs.execute_scheduled_actions([this](sync_state::client_t* client, auto& r) {
+					try {
 					int id = r.template get<uint8_t>();
 					switch (id) {
 					case sync_messages::id_game_info:
@@ -1049,7 +1402,17 @@ struct sync_functions: action_functions {
 							uint64_t hi = r.template get<uint32_t>();
 							sync_st.lobby_mod_fp = lo | (hi << 32);
 						} else sync_st.lobby_mod_fp = 0;
+						{
+							int host_turns = 0;
+							if (r.left() >= 2 && r.ptr[0] == 0x54) host_turns = r.ptr[1];
+							if (!sync_st.lobby_host && host_turns != (int)turn_tag()) {
+								sync_st.lobby_refused = true;
+								this->kill_client(client);
+								return false;
+							}
+						}
 						sync_st.lobby_info_seen = true;
+						if (!sync_st.lobby_host) sync_st.host_h = client->h;
 						break;
 					case sync_messages::id_occupy_slot: {
 						int n = r.template get<uint8_t>();
@@ -1103,6 +1466,13 @@ struct sync_functions: action_functions {
 					default: error("unknown pre game message id %d", id);
 					}
 					return true;
+					} catch (const std::exception&) {
+						// A malformed lobby message drops its sender.
+						++sync_st.malformed_message_count;
+						if (client == sync_st.local_client) throw;
+						if (client_alive(client)) this->kill_client(client);
+						return false;
+					}
 				});
 			}
 		}
@@ -1118,11 +1488,11 @@ struct sync_functions: action_functions {
 				}
 			}
 			++sync_st.sync_frame;
-			send_client_frame();
+			if (!sync_st.turns_on || !sync_st.game_started) send_client_frame();
 
 			if (sync_st.game_started && sync_st.sync_frame % 32 == 0) {
 				update_insync_hash();
-				send_insync_check();
+				if (!sync_st.turns_on) send_insync_check();
 			}
 		}
 
@@ -1140,6 +1510,20 @@ struct sync_functions: action_functions {
 
 			server.set_timeout(std::chrono::seconds(1), std::bind(&syncer_t::timeout_func, this));
 			server.poll(std::bind(&syncer_t::on_new_client, this, std::placeholders::_1));
+
+			if (sync_st.turns_on && sync_st.game_started) {
+				auto turn_pred = [this]() {
+					host_tick();
+					return !sync_st.turns_on || sync_st.sync_frame - sync_st.turn_base_frame <= sync_st.tclient.allowed_until;
+				};
+				while (!turn_pred()) {
+					server.set_timeout(std::chrono::milliseconds(sync_st.turn_ms / 4 + 1), []{});
+					server.run_one(std::bind(&syncer_t::on_new_client, this, std::placeholders::_1));
+				}
+				process_messages();
+				guest_after_frame();
+				return;
+			}
 
 			auto pred = [this]() {
 				return all_clients_in_sync();
@@ -1181,6 +1565,7 @@ struct sync_functions: action_functions {
 		void poll_nonblocking() {
 			server.set_timeout(std::chrono::seconds(1), std::bind(&syncer_t::timeout_func, this));
 			server.poll(std::bind(&syncer_t::on_new_client, this, std::placeholders::_1));
+			host_tick();
 			process_messages();
 		}
 
@@ -1189,6 +1574,13 @@ struct sync_functions: action_functions {
 		// latency window. Conservative (uses sync_frame + 1) so next_frame()
 		// returns immediately without entering the run_until wait.
 		bool ready_to_advance() {
+			if (sync_st.turns_on && sync_st.game_started) {
+				host_tick();
+				if (sync_st.turns_on && sync_st.host_closing && !turn_ready_next()) host_lost();
+				if (sync_st.turns_on) return turn_ready_next();
+			}
+			if (sync_st.host_lost_pending) host_lost();
+			if (sync_st.game_started && sync_st.clients.size() == 1) return true; // alone: nobody to wait for
 			for (auto* c : ptr(sync_st.clients)) {
 				if ((int8_t)(sync_st.sync_frame + 1 - c->frame) >= (int8_t)sync_st.latency) return false;
 			}
@@ -1210,9 +1602,44 @@ struct sync_functions: action_functions {
 			}
 		}
 
+		// The host's leave must run from a turn like everyone's: release it past the pacing wait, then let the sends drain before closing.
+		void host_release_leave() {
+			int slot = sync_st.local_client->player_slot;
+			if (slot == -1) return;
+			sync_st.thost.on_leave((uint8_t)slot, 0);
+			auto on_new = std::bind(&syncer_t::on_new_client, this, std::placeholders::_1);
+			int64_t deadline = now_ms() + sync_st.turn_prof.lag_after_ms;
+			bool released = false;
+			while (!released) {
+				turns::turn_t turn;
+				if (sync_st.thost.release(now_ms(), (int)sync_st.turn_ms, turn)) {
+					auto bytes = turns::encode_turn(turn);
+					for (auto& c : sync_st.clients) {
+						if (c.h && !c.gone && &c != sync_st.local_client) server.send_message(make_message(bytes), c.h);
+					}
+					on_turn(turn);
+					for (auto& e : turn.entries) if (e.slot == slot && e.bytes.size() == 2 && e.bytes[0] == 87) released = true;
+				} else if (now_ms() >= deadline) {
+					return;
+				} else {
+					server.set_timeout(std::chrono::milliseconds(5), []{});
+					server.run_one(on_new);
+				}
+			}
+			deadline = now_ms() + 1000;
+			while (server.send_pending() && now_ms() < deadline) {
+				server.set_timeout(std::chrono::milliseconds(5), []{});
+				server.run_one(on_new);
+			}
+		}
+
 		void leave_game() {
+			if (sync_st.turns_on && sync_st.game_started && sync_st.lobby_host) {
+				host_release_leave();
+				return;
+			}
 			send_leave_game();
-			final_sync();
+			if (!sync_st.turns_on || !sync_st.game_started) final_sync();
 		}
 	};
 
@@ -1337,6 +1764,55 @@ struct sync_functions: action_functions {
 	void input_action(server_T& server, const uint8_t* data, size_t size) {
 		get_syncer(server).send(data, size);
 	}
+
+	template<typename server_T>
+	int turn_backlog(server_T&) {
+		return sync_st.turns_on && sync_st.game_started ? sync_st.tclient.backlog(sync_st.sync_frame - sync_st.turn_base_frame) : 0;
+	}
+	template<typename server_T>
+	int turn_extra_frames(server_T&) {
+		return sync_st.turns_on && sync_st.game_started ? sync_st.tclient.extra_frames(sync_st.sync_frame - sync_st.turn_base_frame) : 0;
+	}
+	// Drop button (after vote_after_ms of a lag line): one vote by any waiting player, the host included, drops the slot.
+	template<typename server_T>
+	void turn_vote_drop(server_T& server, int slot) {
+		if (!sync_st.turns_on || !sync_st.game_started || slot < 0 || slot >= 12) return;
+		if (sync_st.lobby_host) {
+			int own = sync_st.local_client->player_slot;
+			if (own != -1) sync_st.thost.on_vote((uint8_t)own, (uint8_t)slot);
+			return;
+		}
+		if (!sync_st.host_h) return;
+		auto d = server.new_message();
+		d.template put<uint8_t>(sync_messages::id_turn_vote);
+		d.template put<uint8_t>((uint8_t)slot);
+		server.send_message(d, sync_st.host_h);
+	}
+	template<typename server_T>
+	void turn_app_state(server_T& server, uint8_t reason) {
+		if (!sync_st.turns_on || !sync_st.game_started || sync_st.lobby_host || !sync_st.host_h) return;
+		auto d = server.new_message();
+		d.template put<uint8_t>(sync_messages::id_turn_state);
+		d.template put<uint8_t>(reason);
+		server.send_message(d, sync_st.host_h);
+	}
+	// Guest: ms since the last turn while everything received is played and no lag line is shown (the host itself is
+	// silent or slow); 0 when not waiting for the host or under lag_after_ms.
+	template<typename server_T>
+	int turn_host_wait_ms(server_T&) {
+		if (!sync_st.turns_on || !sync_st.game_started || sync_st.lobby_host || !sync_st.host_h || !sync_st.lags.empty()) return 0;
+		if (sync_st.tclient.backlog(sync_st.sync_frame - sync_st.turn_base_frame) > 0) return 0;
+		int64_t waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() - sync_st.last_turn_rx_ms;
+		return waited > sync_st.turn_prof.lag_after_ms ? (int)waited : 0;
+	}
+	// Guest: stop waiting for the host. The turns already received are played out, then the game goes on alone (host_lost).
+	template<typename server_T>
+	void turn_drop_host(server_T& server) {
+		if (!sync_st.turns_on || !sync_st.game_started || sync_st.lobby_host || !sync_st.host_h) return;
+		get_syncer(server).host_link_closing();
+	}
+	std::function<void(int slot)> on_desync;
+	std::function<void(int slot, int reason)> on_drop;
 
 	template<typename server_T>
 	void leave_game(server_T& server) {

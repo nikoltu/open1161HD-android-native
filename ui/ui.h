@@ -13,13 +13,16 @@
 #include "hd_rel.h"
 #include "ddsgrp.h"
 #include "parallax.h"
+#include "foliage.h"
 #include "scr_font.h"
+#include "kr_font.h"
 #include "provenance.h"
 #include "webm.h"
 #include "vp9_inter_pixels.h"
 #include "diag.h"   // in-engine bug-catcher (DIAG); read-only, runtime-gated
 #include "diag_detect.h"
 #include "kbm_defaults.h"
+#include "../turn_lockstep.h" // lag_t for the turn-mode lag banner
 #include "oe_extensions.h" // mod ability icon syntax and the modicon self-test registry
 #include "classic_objectives.h" // G12: Campaign Studio objective state (read-only)
 
@@ -1855,8 +1858,8 @@ struct ui_functions: ui_util_functions {
 	static a_string trigger_sanitize(const a_string& s) {
 		a_string r;
 		for (char c : s) {
-			if ((unsigned char)c >= 0x20) r += c;
-			else if (c == '\n' || c == '\r' || c == 0x12 || c == 0x13) r += ' ';
+			if ((unsigned char)c >= 0x20 || map_text_color_code(c)) r += c;
+			else if (c == '\n' || c == '\r' || c == '\t' || c == 0x12 || c == 0x13) r += ' ';
 		}
 		return r;
 	}
@@ -1910,7 +1913,8 @@ struct ui_functions: ui_util_functions {
 			while (b > a && cur[b - 1] == ' ') --b;
 			a_string line = cur.substr(a, b - a);
 			cur.clear();
-			if (line.empty()) return;
+			// Blank lines are lines: maps push older messages off the text area with them.
+			if (line.empty()) { out.push_back(line); return; }
 			// Runs of spaces inside a line are column alignment for a screen we
 			// are not; collapse them so words do not drift apart.
 			a_string tidy;
@@ -1926,10 +1930,11 @@ struct ui_functions: ui_util_functions {
 		for (char c : raw) {
 			if (c == '\n') { flush(); continue; }
 			if (c == '\r') continue;
-			if ((unsigned char)c < 0x20) { cur += ' '; continue; }
+			if ((unsigned char)c < 0x20) { if (map_text_color_code(c)) cur += c; else if (c == '\t') cur += ' '; continue; }
 			cur += c;
 		}
 		flush();
+		while (!out.empty() && out.back().empty()) out.pop_back();
 		return out;
 	}
 
@@ -2961,7 +2966,7 @@ struct ui_functions: ui_util_functions {
 			int maxw = (obj_w - 2 * tin) / tcw; if (maxw < 8) maxw = 8;
 			a_string para;
 			for (char c : briefing_objectives + a_string("\n")) {
-				if (c != '\n') { if ((unsigned char)c >= 0x20) para += c; continue; }
+				if (c != '\n') { if ((unsigned char)c >= 0x20 || map_text_color_code(c)) para += c; continue; }
 				if (para.empty()) { obj_lines.push_back(para); continue; }
 				size_t i = 0;
 				while (i < para.size()) {
@@ -4006,6 +4011,112 @@ struct ui_functions: ui_util_functions {
 	};
 	hd_water_t hd_water_st;
 	bool hd_water_frame = false;   // marking the water mask this frame
+	// HD foliage (settings, default off): SC:R's terrain dressing drawn over the HD tiles.
+	// HD relief (settings, default off): CASC has no terrain normal / specular maps, so each
+	// HD tile is lit once, when it is cached, from a bump derived from its own diffuse.
+	bool hd_foliage = false;
+	bool hd_relief = false;
+	struct hd_relief_approx {
+		static constexpr float slope = 6.f;     // bump height, in 1/32 tile units
+		static constexpr float gain = 0.9f;     // how far the diffuse term moves from flat
+		static constexpr float spec = 0.14f;    // Blinn-Phong 16 glint, scaled by luma^2
+	};
+	foliage::data_t hd_foliage_st;
+	bool hd_foliage_tried = false;
+	void load_hd_foliage() {
+		if (hd_foliage_tried) return;
+		hd_foliage_tried = true;
+		static const char* names[8] = {"badlands", "platform", "install", "ashworld", "jungle", "desert", "ice", "twilight"};
+		size_t ti = (size_t)game_st.tileset_index;
+		if (ti >= 8 || !load_hd_bytes) return;
+		std::vector<uint8_t> bin, fol, an;
+		if (!load_hd_bytes("tileset/foliage.bin", bin) || !load_hd_bytes(a_string("tileset/") + names[ti] + ".fol", fol)
+			|| !load_hd_bytes(hd_casc_prefix + "tileset/foliage.anim", an)) {
+			ui::log("hd foliage: missing bin / fol / anim\n");
+			return;
+		}
+		foliage::data_t d;
+		if (!foliage::parse(d, world_scale < 2 ? 1 : 2, bin, fol, std::move(an))) { ui::log("hd foliage: unexpected format\n"); return; }
+		d.tileset = (int)ti;
+		hd_foliage_st = std::move(d);
+		ui::log("hd foliage: %s %d entries, %d megatiles\n", names[ti], (int)hd_foliage_st.entries.size(), (int)hd_foliage_st.tiles.size());
+	}
+	void draw_foliage_hd(uint32_t* data, size_t pitch) {
+		load_hd_foliage();
+		foliage::data_t& d = hd_foliage_st;
+		if (!d.ok) return;
+		const int ws = world_scale < 1 ? 1 : world_scale;
+		const int mw = (int)game_st.map_tile_width, mh = (int)game_st.map_tile_height;
+		auto sb = screen_tile_bounds();
+		const int margin = 3;   // canvases reach up to 2 tiles past their tile
+		int tx0 = std::max(0, (int)sb.from.x - margin), tx1 = std::min(mw, (int)sb.to.x + margin);
+		int ty0 = std::max(0, (int)sb.from.y - margin), ty1 = std::min(mh, (int)sb.to.y + margin);
+		const uint32_t anim_tick = (uint32_t)(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 83);
+		for (int ty = ty0; ty != ty1; ++ty) {
+			for (int tx = tx0; tx != tx1; ++tx) {
+				size_t ti = (size_t)ty * mw + tx;
+				size_t index = st.tiles_mega_tile_index[ti];
+				if (index >= d.tiles.size()) continue;
+				const foliage::data_t::tile_t& t = d.tiles[index];
+				if (!t.pct || (st.tiles[ti].flags & tile_t::flag_has_creep)) continue;
+				int bits[80], nb = 0;
+				for (size_t e = 0; e != d.entries.size(); ++e)
+					if (t.mask[e >> 3] >> (e & 7) & 1) bits[nb++] = (int)e;
+				const int attempts = nb < 3 ? nb : 3;   // a tile with many allowed entries must not be carpeted
+				for (int at = 0; at != attempts; ++at) {
+					uint32_t h = foliage::hash3((uint32_t)tx, (uint32_t)ty, 0x100u + (uint32_t)at);
+					if (h % 100 >= t.pct) continue;
+					const size_t e = (size_t)bits[(h >> 8) % (uint32_t)nb];
+					const foliage::entry_t& en = d.entries[e];
+					if (!foliage::prepare_sheet(d, (int)en.sheet)) continue;
+					uint32_t h2 = foliage::hash3(h, 0x51, 0x2f), h3 = foliage::hash3(h, 0x77, 0x13);
+					float u = en.x0 + (en.x1 - en.x0) * foliage::unit(h2), v = en.y0 + (en.y1 - en.y0) * foliage::unit(h2 >> 3 ^ h3);
+					int cx = (int)(((float)(tx * 32) + u * 32.f - (float)screen_pos.x) * ws);
+					int cy = (int)(((float)(ty * 32) + v * 32.f - (float)screen_pos.y) * ws);
+					uint32_t variant = en.variants > 1 ? (en.sheet == 1 ? (anim_tick + (h3 >> 8)) : (h3 >> 8)) % en.variants : 0;
+					float alpha = en.alpha_min + (en.alpha_max - en.alpha_min) * foliage::unit(h3);
+					bool flip = foliage::unit(h2 >> 7) < en.flip;
+					foliage::blit(d, en, en.first + variant, flip, alpha, cx, cy, ws, data, pitch, (int)screen_width, (int)screen_height);
+				}
+			}
+		}
+	}
+	// Bakes the relief lighting into one cached HD tile (n x n, ARGB).
+	static void bake_hd_relief(std::vector<uint32_t>& px, int n) {
+		if (n < 8 || px.size() != (size_t)n * n) return;
+		std::vector<float> lum(px.size());
+		for (size_t i = 0; i != px.size(); ++i) {
+			uint32_t c = px[i];
+			lum[i] = (((c >> 16) & 0xff) * 77 + ((c >> 8) & 0xff) * 150 + (c & 0xff) * 29) * (1.f / (256.f * 255.f));
+		}
+		const float k = hd_relief_approx::slope * (float)n / 32.f / 8.f;
+		const float lx = -0.45f, ly = -0.35f, lz = 0.82f;
+		const float ln = 1.f / std::sqrt(lx * lx + ly * ly + lz * lz);
+		const float Lx = lx * ln, Ly = ly * ln, Lz = lz * ln;
+		float hx = Lx, hy = Ly, hz = Lz + 1.f;
+		const float hn = 1.f / std::sqrt(hx * hx + hy * hy + hz * hz);
+		hx *= hn; hy *= hn; hz *= hn;
+		auto at = [&](int x, int y) { x = x < 0 ? 0 : x >= n ? n - 1 : x; y = y < 0 ? 0 : y >= n ? n - 1 : y; return lum[(size_t)y * n + x]; };
+		for (int y = 0; y != n; ++y) {
+			for (int x = 0; x != n; ++x) {
+				uint32_t c = px[(size_t)y * n + x];
+				if ((c >> 24) < 8) continue;
+				float gx = (at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x - 1, y) + at(x - 1, y + 1));
+				float gy = (at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) - (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1));
+				float nx = -gx * k, ny = -gy * k, nz = 1.f;
+				float inv = 1.f / std::sqrt(nx * nx + ny * ny + 1.f);
+				nx *= inv; ny *= inv; nz *= inv;
+				float lam = (nx * Lx + ny * Ly + nz * Lz) / Lz;
+				float f = 1.f + hd_relief_approx::gain * (lam - 1.f);
+				f = f < 0.6f ? 0.6f : f > 1.5f ? 1.5f : f;
+				float sa = nx * hx + ny * hy + nz * hz;
+				float spec = sa > 0.f ? std::pow(sa, 16.f) * hd_relief_approx::spec * 255.f * lum[(size_t)y * n + x] * lum[(size_t)y * n + x] : 0.f;
+				int r = (int)(((c >> 16) & 0xff) * f + spec), g = (int)(((c >> 8) & 0xff) * f + spec), b = (int)((c & 0xff) * f + spec);
+				r = r > 255 ? 255 : r; g = g > 255 ? 255 : g; b = b > 255 ? 255 : b;
+				px[(size_t)y * n + x] = (c & 0xff000000u) | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+			}
+		}
+	}
 	// Faze 7: unit-shadow softness, 0..100 (settings slider). 0 = classic hard 50%
 	// black; higher lightens the shadow so terrain shows through more.
 	int hd_shadow_soft = 0;
@@ -4275,6 +4386,7 @@ struct ui_functions: ui_util_functions {
 		// source detail reaches the (physical-res) buffer 1:1 instead of crushed then upscaled.
 		int ws = world_scale < 1 ? 1 : world_scale;
 		ddsgrp::frame_t small = ddsgrp::scale_box(full, 32 * ws, 32 * ws);
+		if (hd_relief) bake_hd_relief(small.rgba, 32 * ws);
 		// Faze 7 perf: insert with byte accounting + recency, then trim to a 64 MB
 		// budget via the shared LRU (drops the LEAST-recently-used entries not touched
 		// this frame) -- no more full cache.clear() decode-storm at the cap.
@@ -4579,6 +4691,7 @@ struct ui_functions: ui_util_functions {
 			tile -= width;
 			tile += game_st.map_tile_width;
 		}
+		if (hd_foliage && hd_casc) draw_foliage_hd(data, data_pitch);
 	}
 
 	// Command-card icon ids from here up are mod ability PNGs: ext_png_icon_base + ability index.
@@ -9664,11 +9777,85 @@ struct ui_functions: ui_util_functions {
 	}
 	// Cells a string takes on screen (one per UTF-8 character).
 	static int text_cells(const char* s) {
-		if (!utf8_text(s)) return (int)strlen(s);
+		const bool u = utf8_text(s);
 		int n = 0;
-		for (; *s; ++s) if (((unsigned char)*s & 0xc0) != 0x80) ++n;
+		if (!u) { for (; *s; ++s) if ((unsigned char)*s >= 0x20) ++n; return n; }
+		while (*s) { const unsigned cp = utf8_next(s); if (cp >= 0x20) n += kr_font::is_wide(cp) ? 2 : 1; }
 		return n;
 	}
+	static bool has_wide(const char* s) {
+		if (!utf8_text(s)) return false;
+		while (*s) if (kr_font::is_wide(utf8_next(s))) return true;
+		return false;
+	}
+	kr_font::font_t kr_font_data;
+	bool kr_font_tried = false;
+	kr_font::font_t* kr_font_get() {
+		if (!kr_font_tried) {
+			kr_font_tried = true;
+			std::vector<uint8_t> b;
+			if (load_hd_bytes && load_hd_bytes("font/kostar.ttf", b)) kr_font_data.load(std::move(b));
+			ui::log("kr font: ok=%d\n", (int)kr_font_data.ok);
+		}
+		return kr_font_data.ok ? &kr_font_data : nullptr;
+	}
+	// Text with wide (Hangul / CJK) characters: each takes two cells, drawn from SC:R's Korean font,
+	// or as an empty box when the user's CASC has none. Everything else goes through the normal path.
+	void draw_wide_text(uint32_t* data, size_t pitch, int x, int y, const char* s, uint32_t color, int pct) {
+		const float f = (hud_scale_text ? hud_text_pct(pct) : pct) / 100.0f;
+		const int adv = (int)((ui::unispace_w + 1) * f + 0.5f), ch = std::max(1, (int)(ui::unispace_h * f + 0.5f));
+		const int cr = (color >> 16) & 0xff, cg = (color >> 8) & 0xff, cb = color & 0xff;
+		auto plot = [&](int px, int py, int cov) {
+			if (px < 0 || py < 0 || px + 1 >= (int)screen_width || py + 1 >= (int)screen_height) return;
+			if (cov >= 96) data[(size_t)(py + 1) * pitch + (px + 1)] = 0xff000000u;
+			uint32_t bg = data[(size_t)py * pitch + px];
+			int br = (bg >> 16) & 0xff, bgc = (bg >> 8) & 0xff, bb = bg & 0xff;
+			data[(size_t)py * pitch + px] = 0xff000000u | (uint32_t)((cr * cov + br * (255 - cov)) / 255) << 16
+				| (uint32_t)((cg * cov + bgc * (255 - cov)) / 255) << 8 | (uint32_t)((cb * cov + bb * (255 - cov)) / 255);
+		};
+		a_string run;
+		auto flush = [&]() {
+			if (run.empty()) return;
+			draw_text_rgba_scaled(data, pitch, x, y, run.c_str(), color, pct);
+			x += text_cells(run.c_str()) * adv;
+			run.clear();
+		};
+		kr_font::font_t* kf = kr_font_get();
+		while (*s) {
+			const char* b = s;
+			const unsigned cp = utf8_next(s);
+			if (!kr_font::is_wide(cp)) { run.append(b, s); continue; }
+			flush();
+			const kr_font::glyph_t* g = kf ? kf->get(cp, ch) : nullptr;
+			if (g) {
+				const int gx = x + std::max(0, (2 * adv - g->w) / 2);
+				for (int oy = 0; oy != g->h; ++oy) for (int ox = 0; ox != g->w; ++ox) {
+					const int cov = g->cov[(size_t)oy * g->w + ox];
+					if (cov >= 24) plot(gx + ox, y + ch * 82 / 100 + g->yo + oy, cov);
+				}
+			} else {
+				const int bw = 2 * adv - 3, bh = std::max(2, ch - 3);
+				for (int i = 0; i != bw; ++i) { plot(x + 1 + i, y + 1, 200); plot(x + 1 + i, y + bh, 200); }
+				for (int i = 0; i != bh; ++i) { plot(x + 1, y + 1 + i, 200); plot(x + bw, y + 1 + i, 200); }
+			}
+			x += 2 * adv;
+		}
+		flush();
+	}
+	// BW text colour codes (0x01-0x1F, zero width). Returns the colour, 1 for "the caller's colour",
+	// 0 for "draw nothing until the next code" (0x0B, 0x14), or -1 when c is not a colour code.
+	static int64_t map_text_code_color(char c) {
+		static const uint32_t pal[32] = {
+			0, 1, 0xffb8b8e8, 0xffdcdc3c, 0xffffffff, 0xff848484, 0xffc81818, 0xff10fc18,
+			0xfff40404, 0, 0, 0, 0, 0, 0xff0c48cc, 0xff2cb494,
+			0xff88409c, 0xfff88c14, 0, 0, 0, 0xff703014, 0xffcce0d0, 0xfffcfc38,
+			0xff088008, 0xfffcfc7c, 0xffb8b8e8, 0xffecc4b0, 0xff4068d4, 0xff74a47c, 0xff9090b8, 0xff00e4fc};
+		const unsigned u = (unsigned char)c;
+		if (u == 0x0B || u == 0x14) return 0;
+		if (u >= 32 || !pal[u]) return -1;
+		return pal[u];
+	}
+	static bool map_text_color_code(char c) { return map_text_code_color(c) >= 0; }
 	// The last `room` characters of s (whole UTF-8 characters).
 	static a_string tail_cells(const a_string& s, int room) {
 		size_t b = s.size();
@@ -9681,6 +9868,29 @@ struct ui_functions: ui_util_functions {
 	// Percentage scale: 100 = the atlas's native size (text_scale 2). Needed
 	// because text_scale is an integer and the Unit Display wants 80%.
 	void draw_text_rgba_scaled(uint32_t* data, size_t pitch, int x, int y, const char* s, uint32_t color, int pct) {
+		const char* cc = s;
+		while (*cc && (unsigned char)*cc >= 0x20) ++cc;
+		if (*cc) {   // map text with colour codes: draw the runs between them
+			const float f = (hud_scale_text ? hud_text_pct(pct) : pct) / 100.0f;
+			const int adv = (int)((ui::unispace_w + 1) * f + 0.5f);
+			int64_t cur = color;
+			a_string run;
+			auto put = [&]() {
+				if (run.empty()) return;
+				if (cur) draw_text_rgba_scaled(data, pitch, x, y, run.c_str(), cur == 1 ? color : (uint32_t)cur, pct);
+				x += text_cells(run.c_str()) * adv;
+				run.clear();
+			};
+			for (const char* p = s; *p; ++p) {
+				if ((unsigned char)*p >= 0x20) { run += *p; continue; }
+				put();
+				int64_t c = map_text_code_color(*p);
+				if (c >= 0) cur = c;
+			}
+			put();
+			return;
+		}
+		if (has_wide(s)) { draw_wide_text(data, pitch, x, y, s, color, pct); return; }
 		a_string folded;
 		if (utf8_text(s)) { folded = fold_utf8(s); s = folded.c_str(); }
 		const int W = ui::unispace_w, H = ui::unispace_h;
@@ -12507,6 +12717,102 @@ struct ui_functions: ui_util_functions {
 	// Smoothed lockstep-barrier wait, in ms; the LAN latency readout under the
 	// portrait. Fed by the net loop, meaningless (and unshown) in single player.
 	int net_latency_ms = 0;
+	// Turn-mode lag banner (render + one tap target; the host executes the drop in a turn).
+	// A guest also gets a banner when the host itself goes silent (net_host_wait_ms), with its own Drop.
+	std::vector<bwgame::turns::lag_t> net_lags;
+	std::function<void(int)> on_vote_drop;
+	std::function<void()> on_drop_host;
+	int net_host_wait_ms = 0;
+	int net_lag_after_ms = 2000, net_vote_after_ms = 30000, net_auto_drop_ms = 120000;
+	int net_drop_voted_slot = -1;
+	bool net_drop_pressed = false;
+	static constexpr int net_host_key = 255;
+	const bwgame::turns::lag_t* net_lag_main() const {
+		const bwgame::turns::lag_t* b = nullptr;
+		for (auto& l : net_lags) if (!b || l.waited_ms > b->waited_ms) b = &l;
+		return b;
+	}
+	struct net_banner_t { bool show = false; bool host_wait = false; int key = -1; int waited_ms = 0; int slot = 0; int reason = 0; };
+	net_banner_t net_banner_state() const {
+		net_banner_t r;
+		if (!is_net_game) return r;
+		auto clampms = [](int v) { return std::min(std::max(v, 0), 3600000); };
+		if (auto* l = net_lag_main()) {
+			r.show = true; r.key = l->slot; r.slot = l->slot; r.reason = l->reason; r.waited_ms = clampms(l->waited_ms);
+		} else if (net_host_wait_ms > 0 && clampms(net_host_wait_ms) >= net_lag_after_ms) {
+			r.show = true; r.host_wait = true; r.key = net_host_key; r.waited_ms = clampms(net_host_wait_ms);
+		}
+		return r;
+	}
+	rect net_banner_rect() const {
+		const int w = std::min((int)screen_width - d3(16), d3(420)), h = d3(52);
+		const int x = ((int)screen_width - w) / 2;
+		return {{x, d3(8)}, {x + w, d3(8) + h}};
+	}
+	rect net_drop_rect() const {
+		const rect b = net_banner_rect();
+		const int h = b.to.y - b.from.y;
+		return {{b.from.x, b.to.y + d3(4)}, {b.from.x + d3(120), b.to.y + d3(4) + std::max(h, d3(48))}};
+	}
+	bool net_drop_visible() const {
+		const net_banner_t t = net_banner_state();
+		return t.show && t.waited_ms >= net_vote_after_ms && (t.host_wait ? (bool)on_drop_host : (bool)on_vote_drop);
+	}
+	void draw_net_lag_banner(uint32_t* data, size_t pitch) {
+		const net_banner_t t = net_banner_state();
+		if (!t.show) { net_drop_voted_slot = -1; return; }
+		const int sec = t.waited_ms / 1000;
+		char buf[96], buf2[64];
+		if (t.host_wait) {
+			snprintf(buf, sizeof buf, "Waiting for host . %d s", sec);
+		} else {
+			const char* why = t.reason == bwgame::turns::reason_background ? "in background"
+				: t.reason == bwgame::turns::reason_reconnecting ? "reconnecting" : "lagging";
+			snprintf(buf, sizeof buf, "Waiting for %s - %s . %d s", chat_display_name(t.slot).c_str(), why, sec);
+		}
+		snprintf(buf2, sizeof buf2, "Automatic drop in %d s", std::max(net_auto_drop_ms - t.waited_ms, 0) / 1000);
+		const rect b = net_banner_rect();
+		fill_rect_rgba(data, pitch, b, 0xd0101418u);
+		line_rectangle_rgba(data, pitch, b, 0xffffa030u);
+		const int cw = ui::unispace_w + 1, cx = (b.from.x + b.to.x) / 2, my = (b.from.y + b.to.y) / 2;
+		draw_text_rgba(data, pitch, cx - (int)strlen(buf) * cw / 2, my - ui::unispace_h - d3(1), buf, 0xffffd080u);
+		draw_text_rgba(data, pitch, cx - (int)strlen(buf2) * cw / 2, my + d3(2), buf2, 0xffc0a060u);
+		if (net_drop_visible()) {
+			const bool voted = net_drop_voted_slot == t.key;
+			menu_button(data, pitch, net_drop_rect(), voted ? "Voted" : t.host_wait ? "Drop host" : "Drop", voted ? menu_btn_normal : menu_btn_danger, !voted, 2);
+		}
+	}
+	bool net_drop_input(const native_window::event_t& e) {
+		typedef native_window::event_t ev;
+		if (net_drop_pressed && e.type == ev::type_mouse_button_up && !(net_drop_visible() && game_input && pause_screen == 0)) {
+			net_drop_pressed = false; // the button went away mid-press: swallow its orphan up
+			return true;
+		}
+		if (!net_drop_visible() || !game_input || pause_screen != 0) { net_drop_pressed = false; return false; }
+		const rect r = net_drop_rect();
+		const bool in = in3(r, e.mouse_x, e.mouse_y);
+		switch (e.type) {
+		case ev::type_long_press:
+			return in;
+		case ev::type_mouse_button_down:
+			if (e.button == 1 && in) { net_drop_pressed = true; return true; }
+			return false;
+		case ev::type_touch_down:
+			return in;
+		case ev::type_mouse_button_up:
+			if (net_drop_pressed) {
+				net_drop_pressed = false;
+				const net_banner_t t = net_banner_state();
+				if (in && t.show && net_drop_voted_slot != t.key) {
+					net_drop_voted_slot = t.key;
+					if (t.host_wait) on_drop_host(); else on_vote_drop(t.slot);
+				}
+				return true;
+			}
+			return false;
+		default: return false;
+		}
+	}
 	a_string mission_objectives = "Destroy all of the opponent's buildings\nto eliminate him.";
 
 	// Live mission objectives for the F10 menu. A trigger action (engine
@@ -13615,11 +13921,20 @@ struct ui_functions: ui_util_functions {
 		ui::log("music: end jingle %s %s\n", name, ok ? "playing" : "missing");
 	}
 	int menu_end_of_game(uint32_t* data, size_t pitch, int hx, int hy) {
-		menu_lay_t l = menu_layout([&](const menu_lay_t& m) { return m.bh; });
-		rect b = {{l.x0, l.y}, {l.x1, l.y + l.bh}};
+		const bool eud = st.eud_reject_done;
+		const int note_h = eud ? menu_text_h(3) + hud_h_px(12) : 0;
+		menu_lay_t l = menu_layout([&](const menu_lay_t& m) { return note_h + m.bh; });
+		rect b = {{l.x0, l.y + note_h}, {l.x1, l.y + note_h + l.bh}};
 		if (hx >= 0) return menu_in(b, hx, hy) ? 0 : -1;
 		menu_draw_panel(data, pitch, l, end_dialog_won ? L("VICTORY!") : L("DEFEAT!"), 190,
 			end_dialog_won ? hud_theme().amber : 0xffff5a50u);
+		if (eud) {
+			char note[64];
+			snprintf(note, sizeof(note), L("EUD map not supported (0x%08X)"), (unsigned)st.eud_reject_addr);
+			int sc = 3;
+			while (sc > 2 && menu_text_w(note, sc) > l.x1 - l.x0) --sc;
+			draw_text_rgba(data, pitch, (l.x0 + l.x1) / 2 - menu_text_w(note, sc) / 2, l.y, note, 0xffe0e8f0u, sc);
+		}
 		menu_button(data, pitch, b, L("Continue"), menu_btn_primary, true);
 		return -1;
 	}
@@ -15108,6 +15423,7 @@ struct ui_functions: ui_util_functions {
 			{"VICTORY!", "PERGALE!"},
 			{"Continue", "Testi"},
 			{"DEFEAT!", "PRALAIMEJIMAS"},
+			{"EUD map not supported (0x%08X)", "EUD zemelapis nepalaikomas (0x%08X)"},
 			{"Group assigned", "Grupe priskirta"},
 			{"Defeat...", "Pralaimejimas..."},
 			{"MISSION OBJECTIVES", "MISIJOS TIKSLAI"},
@@ -16946,6 +17262,7 @@ struct ui_functions: ui_util_functions {
 		draw_nuke_indicator(data, pitch);
 		draw_pending_build_shadows(data, pitch);
 		draw_placement_overlay(data, pitch);
+		draw_net_lag_banner(data, pitch);
 		// HUD v2 (native, responsive) takes over the whole HUD when not legacy.
 		if (!ui_legacy) { if (hud_v3) draw_hud3(data, pitch); else draw_hud2(data, pitch); return; }
 		draw_console(data, pitch);
@@ -17327,6 +17644,7 @@ struct ui_functions: ui_util_functions {
 	// HUD; the equip tooltip flashed on press, then the order stole it.)
 	bool hud_control_at(int mx, int my) {
 		if (!game_input) return false;
+		if (net_drop_visible() && in3(net_drop_rect(), mx, my)) return true;
 		if (hud_v3 && hud3_rect_at(mx, my)) return true;   // the v3 elements, 8 dp dead zone (minimap excluded)
 		// The bottom console is an opaque, full-width panel: a tap ANYWHERE on it
 		// (portrait, unit display, empty strip -- not just an interactive control)
@@ -19462,6 +19780,7 @@ struct ui_functions: ui_util_functions {
 					default: break;
 					}
 				}
+				if (net_drop_input(e)) continue;
 				if (hud_v3) {
 					if (e.type == native_window::event_t::type_mouse_button_down && e.button == 1) hud_press_pos = xy(e.mouse_x, e.mouse_y);
 					if (hud3_input(e)) {

@@ -605,11 +605,11 @@ struct state_base_copyable {
 		bool bw; // the table of the first script started (kept for the trace / save layout)
 		xy town_pos;
 		static_vector<ai_thread_t, ai_max_threads> threads; // [0] = main; multirun spawns more
-		static_vector<ai_build_goal, 48> build_goals;
-		static_vector<ai_town_goal, 100> town_goals;
+		static_vector<ai_build_goal, 300> build_goals;
+		static_vector<ai_town_goal, 400> town_goals;
 		static_vector<ai_build_goal, 24> attack_group;
-		static_vector<ai_build_goal, 16> upgrade_goals; // unit_id = upgrade id, count = level
-		static_vector<int, 16> tech_goals;
+		static_vector<ai_build_goal, 64> upgrade_goals; // unit_id = upgrade id, count = level
+		static_vector<int, 48> tech_goals;
 		// v0.83 aiscript define_max (0x4b): a per-unit ceiling the script sets
 		// so its own build goals do not run away. unit_id/count reused.
 		static_vector<ai_build_goal, 32> max_counts;
@@ -18135,6 +18135,7 @@ struct state_functions {
 		}
 		if (u_loaded(u)) unit_unload_impl(u, true);
 		for (unit_t* n : loaded_units(u)) {
+			if (unit_dying(n)) continue; // 0x49FDD0: cargo already on the Die order is neither unloaded nor killed
 			if (unit_is(u, UnitTypes::Terran_Bunker)) {
 				if (!unit_unload(n)) kill_unit(n);
 			} else kill_unit(n);
@@ -22204,10 +22205,8 @@ struct state_functions {
 		st.trigger_cp = -1;
 		st.trigger_cp_live = false;
 		execute_trigger_struct ets;
-		bool first = true;
 		for (int p : active_players()) {
-			if (first) on_trigger_display_text(p, format("EUD map not supported (0x%08X)", st.eud_reject_addr));
-			first = false;
+			on_trigger_display_text(p, format("EUD map not supported (0x%08X)", st.eud_reject_addr));
 			ets.victory_state[p] = 2;
 		}
 		apply_victory_states(ets);
@@ -23644,15 +23643,20 @@ struct state_functions {
 				return;
 			}
 		}
-		if (ai.build_goals.size() < 48) ai.build_goals.push_back({unit_id, count, goal_town});
+		if (ai.build_goals.size() < 300) ai.build_goals.push_back({unit_id, count, goal_town});
 	}
 
 	// 0x431F90: append to the first empty slot of the town table, never merging with an earlier entry
 	// (a script that says build 4 SCV then build 7 SCV owns two entries). Only a computer player has one.
-	void ai_town_goal_add(state::ai_player_t& ai, int unit_id, int count, int pri, bool global, xy town, int cls = 0) {
-		if (cls == 0 && (count > 0x1e || (size_t)unit_id >= 228)) return; // 0x4323D0
-		if (ai.town_goals.size() >= 100 || !count) return;
+	bool ai_town_goal_add(state::ai_player_t& ai, int unit_id, int count, int pri, bool global, xy town, int cls = 0) {
+		if (cls == 0 && (count > 0x1e || (size_t)unit_id >= 228)) return false; // 0x4323D0
+		if (!count) return false;
+		// one 100-slot table per town shared by build / upgrade / tech; a full table drops the entry (0x431FB5)
+		size_t used = 0;
+		for (auto& g : ai.town_goals) if (g.town == town) ++used;
+		if (used >= 100 || ai.town_goals.size() >= 400) return false;
 		ai.town_goals.push_back({(uint8_t)count, (uint8_t)pri, (uint8_t)global, (uint8_t)cls, (uint16_t)unit_id, town});
+		return true;
 	}
 
 	// The scripts of a melee computer player: production goes through the request heap (0x436320 / 0x4361A0).
@@ -24322,21 +24326,22 @@ struct state_functions {
 				ai_expand(owner, (int)args[0], th.town);
 				break;
 			case 0x06: // build (count, unit, priority)
-				if (ai.campaign) ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
-				else ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town); // 0x45BDDA
+				if (ai.campaign) {
+					if (ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town)) ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				} else ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town); // 0x45BDDA
 				break;
 			case 0x07: // upgrade (level, upgrade, priority)
-				if (!ai.campaign) ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town, 1); // 0x45BE30
+				if (!ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town, 1) && ai.campaign) break; // 0x45BE30
 				for (auto& g : ai.upgrade_goals) {
 					if (g.unit_id == (int)args[1]) { if ((int)args[0] > g.count) g.count = (int)args[0]; goto upgrade_added; }
 				}
-				if (ai.upgrade_goals.size() < 16) ai.upgrade_goals.push_back({(int)args[1], (int)args[0]});
+				if (ai.upgrade_goals.size() < 64) ai.upgrade_goals.push_back({(int)args[1], (int)args[0]});
 				upgrade_added:
 				break;
 			case 0x08: // tech (tech, priority)
-				if (!ai.campaign) ai_town_goal_add(ai, (int)args[0], 1, (int)args[1], false, th.town, 2); // 0x45BE78
+				if (!ai_town_goal_add(ai, (int)args[0], 1, (int)args[1], false, th.town, 2) && ai.campaign) break; // 0x45BE78
 				for (int t : ai.tech_goals) if (t == (int)args[0]) goto tech_added;
-				if (ai.tech_goals.size() < 16) ai.tech_goals.push_back((int)args[0]);
+				if (ai.tech_goals.size() < 48) ai.tech_goals.push_back((int)args[0]);
 				tech_added:
 				break;
 			case 0x09: // wait_build (completed)
@@ -24408,7 +24413,6 @@ struct state_functions {
 						ai.garrison.set(gu->index);
 					}
 					for (auto& tg : ai.town_goals) if (!tg.cls) ai_add_goal(ai, tg.id, tg.count, tg.town);
-					ai.town_goals.clear();
 				}
 				ai.campaign = true;
 				if (trigger_tracing()) {
@@ -24632,6 +24636,43 @@ struct state_functions {
 					if (u->secondary_order_type->id != Orders::Cloak) set_secondary_order(u, get_order_type(Orders::Cloak));
 					u->detected_flags = 0x80000000;
 				}
+				break;
+			}
+			case 0x6b: { // create_nuke 0x45C829 (silo 0x45B0D0, nuke 0x45B7A0): an empty silo gets a finished nuke at once
+				if (owner >= 8) break;
+				unit_t* silo = nullptr;
+				for (unit_t* n : ptr(st.player_units[owner])) {
+					if (unit_is(n, UnitTypes::Terran_Nuclear_Silo) && !n->building.silo.ready) { silo = n; break; }
+				}
+				if (!silo || silo->building.silo.nuke) break;
+				unit_t* nuke = create_unit(UnitTypes::Terran_Nuclear_Missile, silo->sprite->position, owner);
+				if (!nuke) break;
+				finish_building_unit(nuke);
+				complete_unit(nuke);
+				hide_unit(nuke);
+				silo->building.silo.nuke = nuke;
+				silo->building.silo.ready = true;
+				nuke->connected_unit = silo;
+				break;
+			}
+			case 0x6d: { // nuke_pos (x, y) 0x45C8A6: an idle Ghost paints (x, y)
+				// 1.16.1 also links the nuke to the Ghost here; the launch order does that, and an early link strands a dying nuke in its silo
+				if (owner >= 8) break;
+				unit_t* ghost = nullptr;
+				for (unit_t* n : ptr(st.player_units[owner])) {
+					if (!unit_is(n, UnitTypes::Terran_Ghost)) continue;
+					auto oid = n->order_type->id;
+					if (oid == Orders::ComputerAI || oid == Orders::GuardPost || oid == Orders::Guard) { ghost = n; break; }
+				}
+				if (!ghost) break;
+				unit_t* silo = nullptr;
+				for (unit_t* n : ptr(st.player_units[owner])) {
+					if (!unit_is(n, UnitTypes::Terran_Nuclear_Silo) || !n->building.silo.ready || !n->building.silo.nuke) continue;
+					unit_t* c = n->building.silo.nuke->connected_unit;
+					if (!c || c == ghost || unit_is(c, UnitTypes::Terran_Nuclear_Silo)) { silo = n; break; }
+				}
+				if (!silo) break;
+				set_unit_order(ghost, get_order_type(Orders::NukePaint), xy((int)args[0], (int)args[1]));
 				break;
 			}
 			case 0x27: // debug (block, text): jump to block

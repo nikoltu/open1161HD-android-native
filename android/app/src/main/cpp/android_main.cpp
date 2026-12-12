@@ -28,6 +28,7 @@
 #include "oe_extensions.h"
 #include "campaign_carry_json.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <mutex>
@@ -100,6 +101,34 @@ struct saved_state {
 // (same selection heuristic gfxtest used in its allocator hook).
 constexpr size_t max_saved_states = 48;
 
+// Written by the Java thread (onPause / onResume), read by the game loop.
+std::atomic<int> g_net_app_state{0};
+// SDL queues the pause on the game thread itself, then blocks it, so the "background" report
+// goes out from an event watch (same thread) rather than from the loop that is about to stop.
+std::thread::id g_net_bg_thread;
+std::function<void()> g_net_bg_flush;
+
+// Network-game WifiLock / wake lock / foreground service (OpenBWActivity.setNetGameLocks); idempotent.
+struct net_locks_t {
+	bool on = false;
+	void set(bool want) {
+		if (want == on) return;
+		on = want;
+#ifdef __ANDROID__
+		JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+		jobject act = (jobject)SDL_AndroidGetActivity();
+		if (!env || !act) return;
+		jclass cls = env->GetObjectClass(act);
+		jmethodID mid = cls ? env->GetMethodID(cls, "setNetGameLocks", "(Z)V") : nullptr;
+		if (mid) env->CallVoidMethod(act, mid, (jboolean)want);
+		if (env->ExceptionCheck()) env->ExceptionClear();
+		if (cls) env->DeleteLocalRef(cls);
+		env->DeleteLocalRef(act);
+#endif
+	}
+	~net_locks_t() { set(false); }
+};
+
 struct main_t {
 	ui_functions ui;
 
@@ -129,6 +158,16 @@ struct main_t {
 	// it cannot desync - it only inserts render-only iterations.
 	std::function<void()> net_poll;
 	std::function<bool()> net_ready;
+	// Turn mode (LAN): the host releases turns; extra_frames is the catch-up backlog.
+	std::function<int()> net_extra_frames;
+	std::function<void(int)> net_vote_drop;
+	std::function<int()> net_backlog;
+	std::function<void(int64_t)> net_set_turn_ms;
+	std::function<std::vector<bwgame::turns::lag_t>()> net_lags;
+	std::function<int()> net_host_wait;
+	std::function<void()> net_thresholds;
+	int net_app_state_sent = -1;
+	std::function<void(int)> net_app_state;
 	std::function<void()> on_sim_frame;
 	std::chrono::steady_clock::time_point last_net_advance;
 
@@ -223,6 +262,10 @@ struct main_t {
 			// v0.54 (experimental): pump the network once up front so peer frame
 			// counters are current before we decide whether we can advance.
 			if (net_poll) net_poll();
+			if (net_extra_frames) {
+				if (net_set_turn_ms) net_set_turn_ms(tick_speed.count()); // game speed can change with the A/Z keys
+				if (net_app_state) net_app_state(g_net_app_state.load());
+			}
 			for (auto i = tick_n; i;) {
 				--i;
 				if (stop_frame >= 0 && (int)ui.st.current_frame >= stop_frame) break;
@@ -231,7 +274,12 @@ struct main_t {
 				// frame render (smooth) while we wait for the peer. A safety
 				// fallback forces one (possibly blocking) advance if we have not
 				// progressed for a while, so the game can never permanently stall.
-				if (net_next_frame && net_ready) {
+				if (net_next_frame && net_ready && net_extra_frames) {
+					if (!net_ready()) { last_tick = now; break; } // no tick debt: catch-up alone makes up frames
+					last_tick += tick_speed;
+					net_next_frame();
+					last_net_advance = clock.now();
+				} else if (net_next_frame && net_ready) {
 					bool ready = net_ready();
 					if (!ready) {
 						bool stalled = clock.now() - last_net_advance >= std::chrono::milliseconds(250);
@@ -298,6 +346,18 @@ struct main_t {
 				}
 				for (auto& v : ui.apm) v.update(ui.st.current_frame);
 				if (i % 4 == 3 && clock.now() - now >= std::chrono::milliseconds(50)) break;
+			}
+			if (net_next_frame && net_extra_frames) {
+				auto budget_end = clock.now() + std::chrono::microseconds(3000);
+				for (int extra = net_extra_frames(); extra > 0 && clock.now() < budget_end; --extra) {
+					if (!net_ready()) break;
+					net_next_frame();
+					for (auto& v : ui.apm) v.update(ui.st.current_frame);
+				}
+				ui.net_lags = net_lags ? net_lags() : decltype(ui.net_lags){};
+				ui.net_host_wait_ms = net_host_wait ? net_host_wait() : 0;
+				if (net_thresholds) net_thresholds();
+				if (net_backlog) ui.net_latency_ms = net_backlog() * (int)tick_speed.count();
 			}
 			// Melee end: engine victory triggers, or (like mini-openbwapi)
 			// no buildings left on one side.
@@ -734,6 +794,11 @@ Java_org_openbw_android_OpenBWActivity_nativePenAir(JNIEnv*, jclass, jint in_ran
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_openbw_android_OpenBWActivity_nativeNetAppState(JNIEnv*, jclass, jint reason) {
+	g_net_app_state.store(reason == 1 ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_openbw_android_OpenBWActivity_nativeSetImeCover(JNIEnv*, jclass, jint frac) {
 	g_ime_frac.store(frac < 0 ? 0 : frac > 10000 ? 10000 : frac);
 }
@@ -971,6 +1036,8 @@ extern "C" int main(int argc, char* argv[]) {
 	int gl_bloom = 0;             // SP Phase 3: real GPU bloom through the GL chain 0..100
 	int gl_grade = 0;             // SE: cinematic color-grade 0..100
 	int hd_water = 0;             // HD water in the GL present stage (default off)
+	int hd_foliage = 0;           // HD foliage over the HD terrain (default off)
+	int hd_relief = 0;            // HD terrain relief lighting, baked per cached tile (default off)
 	int emissive_on = 1;          // open1161HD Faze 7: SC:R emissive self-glow (default on)
 	int soft_shadows = 0;         // open1161HD Faze 7: softer unit shadows (default off)
 	int sun_shadow = 0;           // SHADOWS Phase 1: directional sun shadow (0 = off)
@@ -1108,6 +1175,8 @@ extern "C" int main(int argc, char* argv[]) {
 		else if (arg == "--gl-bloom" && i + 1 < argc) gl_bloom = atoi(argv[++i]); // SP Phase 3 GPU bloom 0..100
 		else if (arg == "--grade" && i + 1 < argc) gl_grade = atoi(argv[++i]); // SE color-grade 0..100
 		else if (arg == "--hd-water" && i + 1 < argc) hd_water = atoi(argv[++i]);
+		else if (arg == "--hd-foliage" && i + 1 < argc) hd_foliage = atoi(argv[++i]);
+		else if (arg == "--hd-relief" && i + 1 < argc) hd_relief = atoi(argv[++i]);
 		else if (arg == "--emissive" && i + 1 < argc) emissive_on = atoi(argv[++i]);
 		else if (arg == "--soft-shadows" && i + 1 < argc) soft_shadows = atoi(argv[++i]);
 		else if (arg == "--sun-shadow" && i + 1 < argc) sun_shadow = atoi(argv[++i]); // directional sun shadow (0/1)
@@ -1734,6 +1803,8 @@ extern "C" int main(int argc, char* argv[]) {
 		ui.hd_gl_bloom = gl_bloom;           // SP Phase 3: GPU bloom 0..100
 		ui.hd_grade = gl_grade;              // SE: color-grade 0..100
 		ui.hd_water = hd_water != 0;
+		ui.hd_foliage = hd_foliage != 0;
+		ui.hd_relief = hd_relief != 0;
 		ui.hd_emissive = emissive_on != 0;
 		ui.hd_shadow_soft = soft_shadows; // 0..100 softness (0 = classic hard)
 		ui.hd_shadow_dir = sun_shadow;        // SHADOWS: directional sun shadow (0/1)
@@ -1813,6 +1884,8 @@ extern "C" int main(int argc, char* argv[]) {
 		game_load_functions load_funcs(ui.st);
 		sync_state sync_st;
 		sync_functions net(ui.st, ui.action_st, sync_st);
+		struct bg_flush_guard_t { ~bg_flush_guard_t() { g_net_bg_flush = nullptr; } } bg_flush_guard;
+		net_locks_t net_locks;
 		sync_server_asio_tcp server;
 
 		// Live replay recording: the seed + final player setup are captured at
@@ -2537,6 +2610,17 @@ extern "C" int main(int argc, char* argv[]) {
 			sync_st.lobby_host = net_host;
 			net.set_local_client_name(!player_name.empty() ? player_name : (net_host ? "host" : "guest"));
 			net.set_local_client_portrait(player_portrait);   // rides the uid handshake (render-only)
+			sync_st.turns_on = true;
+			sync_st.turn_prof = bwgame::turns::lan_profile();
+			net.on_desync = [&](int slot) {
+				log("net: DESYNC slot=%d frame=%d\n", slot, (int)ui.st.current_frame);
+				if (bwgame::diag::enabled())
+					bwgame::diag::emit((long)ui.st.current_frame, "net", bwgame::diag::Sev::error, "NET_DESYNC",
+						"peer state hash differs from the host", "\"slot\":" + std::to_string(slot));
+			};
+			net.on_drop = [&](int slot, int reason) {
+				log("net: DROP slot=%d reason=%d frame=%d\n", slot, reason, (int)ui.st.current_frame);
+			};
 			udp_responder discovery;
 			if (net_host) {
 				server.bind(a_string("0.0.0.0"), net_port);
@@ -2671,6 +2755,18 @@ extern "C" int main(int argc, char* argv[]) {
 					// message box is unreliable while lobby_mode renders) and
 					// hold it long enough to read before returning to launcher.
 					ui.lobby_status = "NEPAVYKO PRISIJUNGTI - PATIKRINKITE IP IR WIFI";
+					auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+					while (std::chrono::steady_clock::now() < until && !ui.window_closed) {
+						ui.update();
+						std::this_thread::sleep_for(std::chrono::milliseconds(42));
+					}
+					return 0;
+				}
+				if (!net_host && sync_st.lobby_refused) {
+					log("net lobby: host turn setting differs from ours\n");
+					discovery.close();
+					net.leave_game(server);
+					ui.lobby_status = "Host uses a different network mode - update both devices";
 					auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
 					while (std::chrono::steady_clock::now() < until && !ui.window_closed) {
 						ui.update();
@@ -2907,6 +3003,36 @@ extern "C" int main(int argc, char* argv[]) {
 			// frame won't block" predicate, so update_live() renders while waiting.
 			m.net_poll = [&]() { net.poll(server); };
 			m.net_ready = [&]() { return net.ready_to_advance(server); };
+			m.net_extra_frames = [&]() { return net.turn_extra_frames(server); };
+			m.net_vote_drop = [&](int slot) { net.turn_vote_drop(server, slot); };
+			m.net_backlog = [&]() { return net.turn_backlog(server); };
+			m.net_set_turn_ms = [&](int64_t tick_ms) { sync_st.turn_ms = (int64_t)sync_st.turn_prof.turn_frames * tick_ms; };
+			m.net_lags = [&]() { return sync_st.lags; };
+			ui.on_vote_drop = [&](int slot) { m.net_vote_drop(slot); };
+			m.net_host_wait = [&]() { return net.turn_host_wait_ms(server); };
+			ui.on_drop_host = [&]() { net.turn_drop_host(server); };
+			m.net_thresholds = [&]() {
+				m.ui.net_lag_after_ms = sync_st.turn_prof.lag_after_ms;
+				m.ui.net_vote_after_ms = sync_st.turn_prof.vote_after_ms;
+				m.ui.net_auto_drop_ms = sync_st.turn_prof.auto_drop_ms;
+			};
+			net_locks.set(true);
+			m.net_app_state = [&](int st) {
+				if (st == m.net_app_state_sent) return;
+				m.net_app_state_sent = st;
+				net.turn_app_state(server, st == 1 ? bwgame::turns::reason_background : bwgame::turns::reason_lagging);
+			};
+			g_net_bg_thread = std::this_thread::get_id();
+			g_net_bg_flush = [&]() { m.net_app_state(1); };
+			static bool bg_watch_added = false;
+			if (!bg_watch_added) {
+				bg_watch_added = true;
+				SDL_AddEventWatch([](void*, SDL_Event* ev) -> int {
+					if (ev->type == SDL_APP_DIDENTERBACKGROUND && g_net_bg_flush && std::this_thread::get_id() == g_net_bg_thread)
+						g_net_bg_flush();
+					return 0;
+				}, nullptr);
+			}
 			m.last_net_advance = clock.now();
 			ui.current_selection_clear();
 			// Camera on the local player's base at net-game start (same world-units /
@@ -3178,6 +3304,7 @@ extern "C" int main(int argc, char* argv[]) {
 				} else if (!m.end_hold_started) { m.game_over = true; m.game_won = true; }
 			}
 			if (ui.cheat_force_lose) { ui.cheat_force_lose = false; m.game_over = true; m.game_won = false; }
+			if (m.game_over || ui.request_exit || ui.window_closed) net_locks.set(false);
 			if (ui.request_exit || ui.window_closed) {
 				// Pause-menu "Leave game" / window close: tear down net, return.
 				save_recorded_replay();
@@ -3357,6 +3484,7 @@ extern "C" int main(int argc, char* argv[]) {
 			if (net_mode && !peer_lost_handled && sync_st.game_started
 					&& ui.st.current_frame > 20 && net.connected_player_count() < 2) {
 				peer_lost_handled = true;
+				net_locks.set(false);
 				int humans = 0;
 				for (int i = 0; i != 8; ++i)
 					if (ui.st.players[i].controller == bwgame::player_t::controller_occupied) ++humans;

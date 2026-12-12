@@ -6,6 +6,34 @@
 #include <jni.h>
 #include "minimap_gen.h"
 #include "oe_profile.h"
+#include "korean.h"
+
+// NewStringUTF needs modified UTF-8; map strings are CP949 or Latin-1 bytes (CheckJNI aborts on them).
+static bool valid_utf8(const bwgame::a_string& s) {
+	size_t i = 0, n = s.size();
+	while (i < n) {
+		unsigned char c = (unsigned char)s[i];
+		size_t k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : 9;
+		if (k == 9 || (c == 0) || i + k >= n + (k ? 0 : 1)) return false;
+		for (size_t j = 1; j <= k; ++j) if (((unsigned char)s[i + j] & 0xC0) != 0x80) return false;
+		if (k == 3) return false;   // 4-byte forms are not modified UTF-8
+		i += k + 1;
+	}
+	return true;
+}
+
+static jstring jstr(JNIEnv* env, const bwgame::a_string& s) {
+	if (valid_utf8(s)) return env->NewStringUTF(s.c_str());
+	bwgame::a_string kn;
+	if (bwgame::korean::korean_locale_to_utf8(s, kn) && valid_utf8(kn)) return env->NewStringUTF(kn.c_str());
+	bwgame::a_string out;
+	for (unsigned char c : s) {
+		if (c == 0) continue;
+		if (c < 0x80) out += (char)c;
+		else { out += (char)(0xC0 | (c >> 6)); out += (char)(0x80 | (c & 0x3F)); }
+	}
+	return env->NewStringUTF(out.c_str());
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_openbw_android_SetupActivity_nativeGenMinimap(
@@ -27,7 +55,7 @@ Java_org_openbw_android_SetupActivity_nativeGenMinimap(
 	env->ReleaseStringUTFChars(jOutPng, outpng);
 	// Return null on success, or the error message so Java can log it.
 	if (ok) return nullptr;
-	return env->NewStringUTF(err.c_str());
+	return jstr(env, err);
 }
 
 // v0.56: scenario name + description for the campaign briefing preview.
@@ -43,7 +71,7 @@ Java_org_openbw_android_SetupActivity_nativeMapInfo(
 	env->ReleaseStringUTFChars(jMapFile, mapfile);
 	if (!ok) return nullptr;
 	bwgame::a_string out = name + "\n" + desc;
-	return env->NewStringUTF(out.c_str());
+	return jstr(env, out);
 }
 
 // UMS lobby: "<scenario 0/1>;<OWNR hex x8>;<SIDE hex x8>", or null on failure.
@@ -57,7 +85,7 @@ Java_org_openbw_android_SetupActivity_nativeMapSlots(
 	catch (...) { ok = false; }
 	env->ReleaseStringUTFChars(jMapFile, mapfile);
 	if (!ok) return nullptr;
-	return env->NewStringUTF(slots.c_str());
+	return jstr(env, slots);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -74,7 +102,7 @@ Java_org_openbw_android_SetupActivity_nativeMapSlotsInternal(
 	env->ReleaseStringUTFChars(jMapPath, mappath);
 	env->ReleaseStringUTFChars(jScratch, scratch);
 	if (!ok) return nullptr;
-	return env->NewStringUTF(slots.c_str());
+	return jstr(env, slots);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -92,7 +120,7 @@ Java_org_openbw_android_SetupActivity_nativeMapInfoInternal(
 	env->ReleaseStringUTFChars(jScratch, scratch);
 	if (!ok) return nullptr;
 	bwgame::a_string out = name + "\n" + desc;
-	return env->NewStringUTF(out.c_str());
+	return jstr(env, out);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -114,7 +142,7 @@ Java_org_openbw_android_SetupActivity_nativeGenMinimapInternal(
 	env->ReleaseStringUTFChars(jMapPath, mappath);
 	env->ReleaseStringUTFChars(jOutPng, outpng);
 	if (ok) return nullptr;
-	return env->NewStringUTF(err.c_str());
+	return jstr(env, err);
 }
 
 // G13: Ganymede Extended profile of a map file. null = classic map (no oe\manifest.json);
@@ -133,7 +161,7 @@ Java_org_openbw_android_SetupActivity_nativeMapProfile(
 		for (char& c : arg) if (c == ';') c = ',';
 		out += ";" + m.kind + ";" + arg + ";" + m.reason;
 	}
-	return env->NewStringUTF(out.c_str());
+	return jstr(env, out);
 }
 
 // Authorship for the launcher's About page: "<author>\n<url>\n<1 = signed with the release key>".
@@ -152,5 +180,5 @@ Java_org_openbw_android_SetupActivity_nativeOrigin(JNIEnv* env, jclass, jobjectA
 		env->DeleteLocalRef(s);
 	}
 	std::string out = provenance::author() + "\n" + provenance::url() + "\n" + (official ? "1" : "0");
-	return env->NewStringUTF(out.c_str());
+	return jstr(env, out);
 }

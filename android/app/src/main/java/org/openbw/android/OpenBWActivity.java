@@ -207,6 +207,20 @@ public class OpenBWActivity extends SDLActivity {
     }
 
     private static native void nativeSetImeCover(int frac);
+    // LAN turn mode: 1 = app in the background, 0 = in front (the game loop forwards it to the host).
+    private static native void nativeNetAppState(int reason);
+
+    @Override
+    protected void onPause() {
+        try { nativeNetAppState(1); } catch (Throwable ignored) {}
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        try { nativeNetAppState(0); } catch (Throwable ignored) {}
+    }
 
     public static final String EXTRA_REPLAY = "replay";
     public static final String EXTRA_MAP = "map";
@@ -585,6 +599,8 @@ public class OpenBWActivity extends SDLActivity {
           int glGrade = getIntent().getIntExtra("gradeStrength", dev.getInt("gradeLevel", 0));
           boolean water = getIntent().getBooleanExtra("hdWater", dev.getBoolean("hdWater", true));
           if (water) { args.add("--hd-water"); args.add("1"); }
+          if (getIntent().getBooleanExtra("hdFoliage", dev.getBoolean("hdFoliage", false))) { args.add("--hd-foliage"); args.add("1"); }
+          if (getIntent().getBooleanExtra("hdRelief", dev.getBoolean("hdRelief", false))) { args.add("--hd-relief"); args.add("1"); }
           boolean pipeOn = dev.getBoolean("sharpenFilter", true) || getIntent().getBooleanExtra("postGl", false) || glBloom > 0 || glGrade > 0;
           if (pipeOn) {
             args.add("--post-gl");
@@ -919,8 +935,32 @@ public class OpenBWActivity extends SDLActivity {
         return true;
     }
 
+    // Native (game thread): a network game started / ended. Locks and service follow it.
+    public void setNetGameLocks(final boolean on) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (on) NetGameService.start(OpenBWActivity.this); else NetGameService.stop(OpenBWActivity.this);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    // Asked once, in the lobby; a refusal only hides the notification, the game still runs.
+    private void askNotificationPermission() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 33) return;
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+            android.content.SharedPreferences sp = getSharedPreferences("netgame", MODE_PRIVATE);
+            if (sp.getBoolean("notif_asked", false)) return;
+            sp.edit().putBoolean("notif_asked", true).apply();
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1161);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onDestroy() {
+        NetGameService.stop(this);
         super.onDestroy();
         returnToEditor();
         // Kills only the ":game" process; the launcher process survives.
@@ -1093,6 +1133,7 @@ public class OpenBWActivity extends SDLActivity {
 
     private void showLobbyOverlay() {
         if (mLayout == null) return;
+        askNotificationPermission();
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(0xFF0B0E16);

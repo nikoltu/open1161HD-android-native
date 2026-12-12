@@ -1,6 +1,7 @@
 // UnifiedAI - THE built-in AI: one bot for all three races with FOUR difficulty
-// levels (very easy / easy / medium / hard). Grown from UnifiedLite (bot ABI v3);
-// this file adds the difficulty layer on ABI v4.
+// levels (very easy / easy / medium / hard). Grown from UnifiedLite (bot ABI v3),
+// which stays in tools/ as the frozen, device-validated base; this file adds the
+// difficulty layer on ABI v4.
 //
 // Difficulty = DATA: one `level_t` row per level (LEVELS[4]) of honest, non-
 // cheating knobs -- decision cadence, reaction delay, order budget, economy
@@ -30,11 +31,11 @@
 // Deterministic like the Lite bots: every command goes through the host's
 // recorded action path. Reads only the public ABI.
 //
-// Unit / tech / upgrade ids verified against the BWAPI type tables (units.dat
+// Unit / tech / upgrade ids verified against tools/bwapi_shim/BWAPI.h (units.dat
 // index; BWAPI TechType / UpgradeType). Zerg upgrades are intentionally absent in
 // v1 (ids not yet verified -- do not guess).
 //
-// Build (from repo root): bash android/scripts/build-ai.sh
+// Build (from repo root): bash tools/build-bots.sh   (or bundle-bots.sh)
 
 #include "bot_api.h"
 
@@ -66,13 +67,13 @@ enum {
 	// neutral
 	N_MIN1 = 176, N_MIN2 = 177, N_MIN3 = 178, N_GEYSER = 188,
 };
-// Extra unit ids (UnitTypeData.h / BWAPI.h, byte-exact from units.dat).
+// Extra unit ids (tools/bwapi_shim/UnitTypeData.h / BWAPI.h, byte-exact from units.dat).
 enum {
 	T_GOLIATH = 3, T_SCIENCE_VESSEL = 9, T_DROPSHIP = 11, T_BATTLECRUISER = 12, T_TANK_SIEGED = 30, T_VALKYRIE = 58,
 	P_CORSAIR = 60, P_DARK_ARCHON = 63, P_ARCHON = 68, P_SHUTTLE = 69, P_SCOUT = 70, P_ARBITER = 71, P_CARRIER = 72, P_INTERCEPTOR = 73,
 	Z_GUARDIAN = 44, Z_QUEEN = 45, Z_DEFILER = 46, Z_SCOURGE = 47, Z_DEVOURER = 62,
 };
-// TechType ids (TechUpgradeData.h kTechTypes; index = line - 11).
+// TechType ids (tools/bwapi_shim/TechUpgradeData.h kTechTypes; index = line - 11).
 enum { T_CONTROL_TOWER = 115, T_SCIENCE_FACILITY = 116, P_OBSERVATORY = 159, Z_EGG = 36, Z_LURKER_EGG = 97 };   // bwenums.h UnitTypes order
 enum { TECH_STIM = 0, TECH_SIEGE_MODE = 5, TECH_BURROWING = 11, TECH_PSI_STORM = 19, TECH_LURKER_ASPECT = 32 };
 // UpgradeType ids (kUpgradeTypes; index = line - 58). NOTE: 29 is Muscular Augments --
@@ -155,7 +156,7 @@ static const bo_step BO_T_VS_ZERG[] = {   // bio + academy fast: marines/medics/
 	{ 26, T_DEPOT, 3 }, { 30, T_CC, 2 }, BO_END };
 // 2 rax + bunker BEFORE the factory. The straight 1-rax factory expand is a
 // player's build that survives on wall-ins and micro; measured with
-// botmatch (3 seeds, vs the native Protoss AI) it lost 2 of 3 to the first
+// tools/botmatch (3 seeds, vs the native Protoss AI) it lost 2 of 3 to the first
 // 6-zealot push at 4:30 with three marines on the field.
 static const bo_step BO_T_VS_PROTOSS[] = { // 2 rax + bunker -> factory/tanks
 	{ 9, T_DEPOT, 1 }, { 11, T_BARRACKS, 1 }, { 13, T_BARRACKS, 2 }, { 15, T_DEPOT, 2 },
@@ -176,14 +177,14 @@ static const bo_step BO_P_VS_TERRAN[] = { // 1 gate core -> dragoon range, then 
 	{ 15, P_PYLON, 2 }, { 17, P_GATEWAY, 2 }, { 20, P_CITADEL, 1 }, { 22, P_PYLON, 3 },
 	{ 24, P_ARCHIVES, 1 }, { 26, P_FORGE, 1 }, { 30, P_NEXUS, 2 }, BO_END };
 // Zealots first, gas later. The gas-at-13 version had 3 zealots at 4:30 against
-// the native Protoss AI's 7 and lost the mirror in 2 of 3 seeds (botmatch).
+// the native Protoss AI's 7 and lost the mirror in 2 of 3 seeds (tools/botmatch).
 static const bo_step BO_P_VS_PROTOSS[] = { // 3 gate zealots -> core/goons -> forge
 	{ 8, P_PYLON, 1 }, { 10, P_GATEWAY, 1 }, { 12, P_GATEWAY, 2 }, { 15, P_PYLON, 2 },
 	{ 18, P_GATEWAY, 3 }, { 21, P_ASSIM, 1 }, { 23, P_PYLON, 3 }, { 24, P_CORE, 1 },
 	{ 28, P_FORGE, 1 }, { 32, P_NEXUS, 2 }, BO_END };
 
 // ---- Zerg openings (buildings only -- units come from larva rules) ----------
-// Pool BEFORE the second hatchery ("overpool"): measured with botmatch, the
+// Pool BEFORE the second hatchery ("overpool"): measured with tools/botmatch, the
 // 12-hatch-then-pool order had its first zerglings at ~4:50 -- after the native
 // Protoss/Terran AI's first push had already killed the drones at the natural.
 // Hydralisk den BEFORE the lair, gas at 13: measured (botmatch eval, hard): Zerg
@@ -194,7 +195,7 @@ static const bo_step BO_Z_VS_TERRAN[] = { // overpool -> hatch -> hydra den -> l
 	{ 16, Z_OVERLORD, 3 }, { 17, Z_HYDRA_DEN, 1 }, { 19, Z_LAIR, 1 }, { 24, Z_OVERLORD, 4 },
 	{ 30, Z_HATCH, 3 }, { 32, Z_EVO, 1 }, { 38, Z_SPIRE, 1 }, BO_END };   // lair right after the den: lurkers are the plan vs bio
 static const bo_step BO_Z_VS_PROTOSS[] = { // overpool -> hatch -> hydra den (hydras vs gateway)
-	{ 9, Z_OVERLORD, 2 }, { 10, Z_POOL, 1 }, { 12, Z_HATCH, 2 }, { 13, Z_EXTRACTOR, 1 },
+	{ 9, Z_OVERLORD, 2 }, { 12, Z_HATCH, 2 }, { 11, Z_POOL, 1 }, { 13, Z_EXTRACTOR, 1 },
 	{ 16, Z_OVERLORD, 3 }, { 17, Z_HYDRA_DEN, 1 }, { 22, Z_EVO, 1 }, { 24, Z_OVERLORD, 4 },
 	{ 26, Z_LAIR, 1 }, { 30, Z_HATCH, 3 }, BO_END };
 static const bo_step BO_Z_VS_ZERG[] = {   // 9 pool: lings first, mirror is decided early
@@ -244,15 +245,47 @@ struct level_t {
 	int handicap_idle, saving; // % of ticks skipped entirely; 0 never bank, 1 bank for depots only, 2 full discipline
 	int micro;                 // 0 none (units trickle), 1 army acts as a group + retreats, 2 + focus fire / pull-back / kiting
 	int first_wave;            // micro 0: no attack before this frame; waves then go out on the cooldown, ahead or not
+	// in-match adaptation: 0 none, 1 situational flags only,
+	// 2 enemy-plan classes + counter table, 3 + trade check and counter-attack window
+	int adapt, check_period, adapt_delay, min_commit, max_switches, rescout, stale;
+	int edge;                  // hard-only late-game tempo: parity attack from 7:30 (not 9:43), one Comsat per Command Center
 };
 static const level_t LEVELS[4] = {
-	// tick react ord | wk/b maxwk | sm smp | ok dly | bases exw exf | wave  cd  an ad ret | upg tec rsh aa sc | idle sav mic | 1st wave
-	{ 48, 720, 4,     10, 20,      2, 0,     0, 6,     1, 99,   0,      8, 2880, 1, 0,  0,    0, 0, 0, 0, 0,    30, 0, 0,   10080 },  // 0 very easy
-	{ 24, 360, 8,     14, 40,      4, 0,     1, 3,     2, 20,   0,     12, 2160, 1, 0,  0,    1, 1, 1, 1, 1,    10, 1, 0,    8640 },  // 1 easy
-	{ 12,  96, 0,     16, 60,      4, 4,     2, 0,     3, 16, 1000,    18, 1200, 1, 1, 40,    3, 2, 2, 2, 2,     0, 2, 1,       0 },  // 2 medium
-	{  6,   0, 0,     18, 70,      4, 4,     2, 0,     5, 16,  600,    18,  900, 10, 11, 70,  3, 3, 3, 3, 3,     0, 2, 2,       0 },  // 3 hard
+	// tick react ord | wk/b maxwk | sm smp | ok dly | bases exw exf | wave  cd  an ad ret | upg tec rsh aa sc | idle sav mic | 1st wave | adapt chk dly commit sw rsc stale | edge
+	{ 48, 720, 4,     10, 20,      2, 0,     0, 6,     1, 99,   0,      8, 2880, 1, 0,  0,    0, 0, 0, 0, 0,    30, 0, 0,   10080,   0,   0,   0,    0, 0, 0,    0,   0 },  // 0 very easy
+	{ 24, 360, 8,     14, 40,      4, 0,     1, 3,     2, 20,   0,     12, 2160, 1, 0,  0,    1, 1, 1, 1, 1,    10, 1, 0,    8640,   1,   0,   0,    0, 0, 0,    0,   0 },  // 1 easy
+	{ 12,  96, 0,     16, 60,      4, 4,     2, 0,     3, 16, 1000,    18, 1200, 1, 1, 40,    3, 2, 2, 2, 2,     0, 2, 1,       0,   2, 480, 720, 2880, 2, 1, 4320,   0 },  // 2 medium
+	{  6,   0, 0,     22, 75,      4, 4,     2, 0,     5, 16,  600,    18,  900, 10, 11, 70,  3, 3, 3, 3, 3,     0, 2, 2,       0,   3, 240, 240, 1440, 4, 2, 2880,   1 },  // 3 hard
 };
 static const char* LEVEL_NAMES[4] = { "very easy", "easy", "medium", "hard" };
+
+// ------------------------------------------------- in-match adaptation -----
+// Enemy-plan classes, read from what we have seen.
+enum {
+	EC_EARLY_RUSH = 1, EC_ONE_BASE_TIMING = 2, EC_FAST_EXPAND = 4, EC_TECH_CLOAK = 8,
+	EC_AIR = 16, EC_MECH = 32, EC_TURTLE = 64, EC_MACRO = 128, EC_N = 8
+};
+static const char* EC_NAMES[EC_N] = { "rush", "1base", "fastexp", "cloak", "air", "mech", "turtle", "macro" };
+enum { ST_ON_TRACK, ST_BEHIND, ST_THREATENED, ST_LOSING_TRADES, ST_BLIND };
+static const char* ST_NAMES[5] = { "ok", "behind", "threat", "trades", "blind" };
+// Active plan (§3.1). PL_STD = the unchanged behaviour; the others are counter-table rows.
+enum { PL_STD, PL_HOLD, PL_PUNISH, PL_MACRO, PL_N };
+enum { POST_ATTACK, POST_HOLD };
+struct plan_t {
+	const char* name;
+	int posture;          // POST_ATTACK: waves as before; POST_HOLD: no waves, the army stands by our front base
+	int worker_pct;       // % of the level's worker target
+	int army_floor_add;   // strength kept under arms on top of the usual floor (T / P)
+	int prod_max;         // barracks / gateways added when the plan asks for production (0 = the usual 3)
+	int sdef_want;        // static defence at the front base (bunkers / cannons / sunkens)
+	int expand_ok;
+};
+static const plan_t PLANS[PL_N] = {
+	{ "std",    POST_ATTACK, 100, 0, 0, 0, 1 },
+	{ "hold",   POST_HOLD,   100, 8, 4, 2, 0 },
+	{ "punish", POST_ATTACK, 100, 0, 0, 0, 1 },
+	{ "macro",  POST_ATTACK, 100, 0, 0, 0, 1 },   // vs a turtle: static defence counts half, out-expand it
+};
 
 // ---------------------------------------------------------------- bot ------
 struct bot_t {
@@ -286,6 +319,7 @@ struct bot_t {
 	int my_army = 0, enemy_army = 0;
 	// difficulty layer
 	const level_t* L = &LEVELS[2]; int level_id = 2;
+	int32_t last_comsat = -100000;
 	level_t Lcopy;                                           // only used by the botmatch micro A/B override
 	uint32_t rng = 0x9e3779b9u;                              // bot-side LCG for the idle handicap (not the sim's)
 	int32_t rush_since = -1, air_since = -1, exp_since = -1;  // react_delay bookkeeping per flag
@@ -335,6 +369,20 @@ struct bot_t {
 	int32_t last_threat_frame = -100000;
 	struct visit_t { int32_t x, y, frame; };
 	visit_t visits[64]; int nvisits = 0;                      // army search: when each site was last looked at
+	// enemy model (adaptation §3.2): cumulative, from what we have seen
+	int e_prod = 0, e_fact = 0, e_workers_max = 0, e_bases_max = 0, e_army_peak = 0;
+	int32_t e_base2_frame = -1, e_first_army_frame = -1, e_army_peak_frame = -1, e_info_frame = -1;
+	bool e_proxy = false;
+	int32_t e_lead_frame = -1;   // first fresh look (from 3:30) at an army at least as big as ours
+	// trades (§3.4): fighters lost / killed (strength), decaying by 1/8 per 240 frames (~2 min memory)
+	intptr_t tr_my_id[400]; int tr_my_str[400]; int tr_nmy = 0;
+	intptr_t tr_en_id[400]; int tr_en_str[400]; int32_t tr_en_x[400], tr_en_y[400]; int tr_nen = 0;
+	int tr_lost = 0, tr_killed = 0; int32_t tr_decay = 0; int32_t regroup_until = -1;
+	int32_t ec_since[EC_N] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+	int ec_raw = 0, ec = 0, ec_status = ST_ON_TRACK;   // classes now / accepted (persisted adapt_delay) / plan health
+	int32_t last_check = -100000;
+	int plan = PL_STD, switches = 0; int32_t plan_since = 0;
+	int32_t last_rescout = -100000; int rescouts = 0;
 };
 
 extern "C" int openbw_bot_abi(void) { return 6; }
@@ -350,7 +398,7 @@ extern "C" void* openbw_bot_create(ob_bot_host* h, const ob_host_api* api) {
 	// difficulty() (its table is shorter -- never touch v4 fields without the
 	// version check) and gets medium = UnifiedLite.
 	int lvl = (api->abi_version >= 4 && api->difficulty) ? api->difficulty(h) : 2;
-	// A/B hook for botmatch only (the launcher never sends >= 100): level
+	// A/B hook for tools/botmatch only (the launcher never sends >= 100): level
 	// + 100 * (1 + micro) overrides the level's micro knob, so "hard with micro"
 	// can be played against "hard without" and the micro layer measured alone.
 	int micro_override = -1;
@@ -481,7 +529,7 @@ static void collect_clusters(ob_unit* mine, int n, ob_unit* theirs, int ne, ob_u
 	// its FIELDS. (The old test measured to the cluster CENTROID: on Challenger the
 	// main Nexus is 7.5 tiles from its own line's centroid, so the main's minerals
 	// counted as a free site and the "expansion" was a second Nexus in the main --
-	// found with botmatch.) A neighbouring natural's fields are >8 tiles from
+	// found with tools/botmatch.) A neighbouring natural's fields are >8 tiles from
 	// the main's town hall, so it stays free.
 	for (int c = 0; c != nc; ++c) g_cls[c].taken = g_cls[c].cnt < 3;   // a stray field is not a base site
 	for (int k = 0; k != nn; ++k) {
@@ -521,7 +569,7 @@ static int find_expansion(const bot_t* b, int32_t frame, int32_t hx, int32_t hy,
 
 // ============================================================ base planner ===
 // Where a building goes is decided here, not by "first free tile in a ring
-// around the town hall". Measured with botmatch (host harness) before this
+// around the town hall". Measured with tools/botmatch (host harness) before this
 // existed: Protoss stacked every pylon in one touching column (nearest-neighbour
 // 2 tiles, all "clumped"), 6 of 9 buildings hugged the Nexus, 9 touching pairs --
 // no lanes for units, and too little power field for later gateways. A player
@@ -791,6 +839,121 @@ static int plan_expansion(plan_ctx& c, intptr_t worker, int type, int cx, int cy
 	return nk ? 0 : (unexplored ? -1 : 0);
 }
 
+// Enemy model + enemy-plan classes + plan health (adaptation §3.2-3.4). Reads only
+// what we see / remember; never consumes b->rng.
+static bool is_bld(int t) { return t >= 106 && t < 176; }
+static void adapt_model(bot_t* b, int32_t frame, const ob_unit* mine, int n, const ob_unit* theirs, int nvis, int ne,
+                        const census_t& M, const census_t& E) {
+	const level_t* L = b->L;
+	int prod = E.cnt[T_BARRACKS] + E.cnt[T_FACTORY] + E.cnt[T_STARPORT] + E.cnt[P_GATEWAY] + E.cnt[P_ROBO] + E.cnt[P_STARGATE];
+	if (prod > b->e_prod) b->e_prod = prod;
+	if (E.cnt[T_FACTORY] > b->e_fact) b->e_fact = E.cnt[T_FACTORY];
+	if (E.workers > b->e_workers_max) b->e_workers_max = E.workers;
+	if (E.bases > b->e_bases_max) b->e_bases_max = E.bases;
+	if (E.bases >= 2 && b->e_base2_frame < 0) b->e_base2_frame = frame;
+	if (E.army > 0 && b->e_first_army_frame < 0) b->e_first_army_frame = frame;
+	if (E.str > b->e_army_peak) { b->e_army_peak = E.str; b->e_army_peak_frame = frame; }
+	for (int i = 0; i != nvis; ++i) {
+		int t = theirs[i].type;
+		if (!is_bld(t)) continue;
+		b->e_info_frame = frame;   // we are looking at one of their buildings right now
+		if (b->home_x >= 0 && d2(theirs[i].x, theirs[i].y, b->home_x, b->home_y) < (int64_t)1280 * 1280) b->e_proxy = true;
+	}
+	(void)ne;
+	{   // trades: our fighters gone since last tick = lost; a visible enemy fighter that vanished next to ours = killed
+		static intptr_t ids[400]; static int st[400]; int k = 0;
+		for (int i = 0; i != n && k < 400; ++i) if (is_army(mine[i].type) && mine[i].completed) { ids[k] = mine[i].id; st[k++] = unit_str(mine[i].type); }
+		for (int j = 0; j != b->tr_nmy; ++j) {
+			bool alive = false;
+			for (int i = 0; i != k && !alive; ++i) alive = ids[i] == b->tr_my_id[j];
+			if (!alive) b->tr_lost += b->tr_my_str[j];
+		}
+		memcpy(b->tr_my_id, ids, k * sizeof ids[0]); memcpy(b->tr_my_str, st, k * sizeof st[0]); b->tr_nmy = k;
+		for (int j = 0; j != b->tr_nen; ++j) {
+			bool there = false;
+			for (int i = 0; i != nvis && !there; ++i) there = theirs[i].id == b->tr_en_id[j];
+			if (there) continue;
+			for (int i = 0; i != n; ++i)
+				if (is_army(mine[i].type) && d2(mine[i].x, mine[i].y, b->tr_en_x[j], b->tr_en_y[j]) < (int64_t)224 * 224) { b->tr_killed += b->tr_en_str[j]; break; }
+		}
+		k = 0;
+		for (int i = 0; i != nvis && k < 400; ++i) if (is_army(theirs[i].type) && theirs[i].completed) {
+			b->tr_en_id[k] = theirs[i].id; b->tr_en_str[k] = unit_str(theirs[i].type); b->tr_en_x[k] = theirs[i].x; b->tr_en_y[k] = theirs[i].y; ++k;
+		}
+		b->tr_nen = k;
+		if (frame - b->tr_decay >= 240) { b->tr_decay = frame; b->tr_lost -= b->tr_lost / 8; b->tr_killed -= b->tr_killed / 8; }
+	}
+	int period = L->check_period ? L->check_period : 240;
+	if (frame - b->last_check < period) return;
+	b->last_check = frame;
+	const int32_t MIN = 1440;   // one game minute in frames (Fastest)
+	bool fresh = b->e_info_frame >= 0 && frame - b->e_info_frame <= (L->stale ? L->stale : 2880);
+	int raw = 0;
+	if ((b->e_first_army_frame >= 0 && b->e_first_army_frame < 3 * MIN) || b->e_proxy
+	    || (frame < 5 * MIN / 2 && b->e_prod >= 2 && b->e_workers_max <= 10)) raw |= EC_EARLY_RUSH;
+	// one base past 3:30 and an army at least as big as ours (or three production buildings):
+	// everything is going into units, and the push comes before our expansion pays
+	if (fresh && frame >= 7 * MIN / 2 && b->e_lead_frame < 0 && E.str + E.sdef >= 12 && E.str + E.sdef >= M.str) b->e_lead_frame = frame;
+	if (frame >= 7 * MIN / 2 && frame <= 8 * MIN && b->e_bases_max <= 1 && b->e_workers_max <= 24
+	    && (b->e_prod >= 3 || b->e_lead_frame >= 0)) raw |= EC_ONE_BASE_TIMING;
+	if (b->e_base2_frame >= 0 && b->e_base2_frame < 4 * MIN && E.str <= M.str) raw |= EC_FAST_EXPAND;
+	if (b->enemy_cloak) raw |= EC_TECH_CLOAK;
+	if (b->enemy_air || E.cnt[P_STARGATE] || E.cnt[Z_SPIRE] || E.cnt[T_CONTROL_TOWER]) raw |= EC_AIR;
+	if (b->e_fact >= 2 || E.cnt[T_TANK] + E.cnt[T_TANK_SIEGED] >= 3) raw |= EC_MECH;
+	if (frame >= 6 * MIN && E.sdef >= 15 && E.str * 2 <= M.str) raw |= EC_TURTLE;
+	if (E.bases >= 3) raw |= EC_MACRO;
+	int delay = L->adapt_delay ? L->adapt_delay : 240, acc = 0;
+	for (int k = 0; k != EC_N; ++k) {
+		if (!(raw & (1 << k))) { b->ec_since[k] = -1; continue; }
+		if (b->ec_since[k] < 0) b->ec_since[k] = frame;
+		if (frame - b->ec_since[k] >= delay) acc |= 1 << k;
+	}
+	b->ec_raw = raw;
+	int st = ST_ON_TRACK;
+	if (!fresh && frame >= 4 * MIN) st = ST_BLIND;
+	if (fresh && (E.str + E.sdef) * 10 >= M.str * 13 + 40) st = ST_BEHIND;
+	if (b->tr_lost >= 16 && b->tr_lost >= 2 * b->tr_killed + 4) st = ST_LOSING_TRADES;
+	if (b->rush || b->tel_threat > 0) st = ST_THREATENED;
+	// counter table (§3.5) with commitment (§3.6)
+	int want = b->plan; const char* why = "";
+	if (L->adapt >= 2) {
+		bool committed = frame - b->plan_since < L->min_commit;
+		bool wave_broken = b->e_army_peak >= 16 && E.str * 10 <= b->e_army_peak * 4 && frame - b->e_army_peak_frame >= 480 && b->tel_threat == 0 && !b->rush;
+		bool can_switch = b->switches < L->max_switches;
+		if (b->plan == PL_STD && can_switch) {
+			// only while it is still a read on their build; a bigger army at 6:00 is ordinary play (pressure handles it)
+			if ((acc & EC_ONE_BASE_TIMING) && frame < 11 * MIN / 2) { want = PL_HOLD; why = "1base"; }
+			else if ((acc & EC_EARLY_RUSH) && frame < 5 * MIN) { want = PL_HOLD; why = "rush"; }
+			else if ((acc & EC_TURTLE)) { want = PL_MACRO; why = "turtle"; }
+		}
+		else if (b->plan == PL_HOLD && !committed) {
+			if (wave_broken) { want = L->adapt >= 3 ? PL_PUNISH : PL_STD; why = "wave_broken"; }
+			else if (b->e_bases_max >= 2) { want = PL_STD; why = "enemy_expanded"; }
+			else if (frame >= 10 * MIN) { want = PL_STD; why = "timeout"; }
+			else if (!(acc & (EC_ONE_BASE_TIMING | EC_EARLY_RUSH)) && st == ST_ON_TRACK && M.str >= E.str + E.sdef) { want = PL_STD; why = "calm"; }
+		}
+		else if (b->plan == PL_MACRO && !committed && !(raw & EC_TURTLE)) { want = PL_STD; why = "no_turtle"; }
+		else if (b->plan == PL_PUNISH && ((frame - b->plan_since >= 1440 && !b->attacking) || frame - b->plan_since >= 2880)) { want = PL_STD; why = "punished"; }
+		// losing fight after fight (hard): stop feeding waves until clearly ahead again
+		if (L->adapt >= 3 && st == ST_LOSING_TRADES && b->regroup_until < frame && b->plan != PL_HOLD) {
+			b->regroup_until = frame + L->min_commit;
+			char s2[96]; snprintf(s2, sizeof s2, "UA regroup lost %d killed %d", b->tr_lost, b->tr_killed); b->api->log(b->h, s2);
+		}
+	}
+	bool switched = want != b->plan;
+	if (switched) { b->plan = want; b->plan_since = frame; ++b->switches; }
+	if (acc != b->ec || st != b->ec_status || switched) {
+		char s[220], cl[96]; int o = 0; cl[0] = 0;
+		for (int k = 0; k != EC_N; ++k) if (acc & (1 << k)) o += snprintf(cl + o, sizeof cl - o, "%s%s", o ? "+" : "", EC_NAMES[k]);
+		snprintf(s, sizeof s, "UA adapt f%d cls %s mask %d status %s age %d plan %s%s%s | prod %d wk %d bases %d estr %d mstr %d",
+		         (int)frame, o ? cl : "-", acc, ST_NAMES[st], b->e_info_frame >= 0 ? (int)(frame - b->e_info_frame) : -1,
+		         PLANS[b->plan].name, switched ? " why " : "", why, b->e_prod, b->e_workers_max, b->e_bases_max, E.str + E.sdef, M.str);
+		b->api->log(b->h, s);
+	}
+	b->ec = acc; b->ec_status = st;
+	(void)mine; (void)n;
+}
+
 extern "C" void openbw_bot_frame(void* p) {
 	bot_t* b = (bot_t*)p;
 	const ob_host_api* api = b->api;
@@ -912,6 +1075,9 @@ extern "C" void openbw_bot_frame(void* p) {
 		b->rush = delayed(near >= 2 || (near >= 1 && frame < 4000), b->rush_since);
 		b->tel_near = near;
 	}
+	adapt_model(b, frame, mine, n, theirs, nvis, ne, M, E);
+	const plan_t& PL = PLANS[b->plan];
+	const bool hold = PL.posture == POST_HOLD;
 	// Army orders honour the per-tick budget (a limited player can't re-task every
 	// unit at once); economy orders never count against it.
 	auto amove = [&](intptr_t id, int32_t x, int32_t y) {
@@ -1390,7 +1556,7 @@ extern "C" void openbw_bot_frame(void* p) {
 	// The home army (not the units out on an attack) converges on the intruder;
 	// with too few fighters the nearest workers gang up on it, as a player would.
 	if (L->rush_defense > 0) {
-		// Enemy WORKERS in our base count too. Play-test on the tablet: SCVs
+		// Enemy WORKERS in our base count too. Play-test on a tablet: SCVs
 		// walked into the bot's mineral line and killed probes 13 -> 4 while five
 		// zealots stood at the staging point -- only "army" types were a threat, so a
 		// worker rush / harassment (or a scout that starts hitting things) was
@@ -1444,6 +1610,7 @@ extern "C" void openbw_bot_frame(void* p) {
 	// as soon as it finishes.
 	if (b->race == R_ZERG && L->rush_defense >= 2 && M.done[Z_POOL]) {
 		int want_sunk = b->rush ? 3 : (frame > 4500 ? (L->rush_defense >= 3 ? 2 : 1) : 0);
+		if (hold && want_sunk < PL.sdef_want + 1) want_sunk = PL.sdef_want + 1;
 		if (M.cnt[Z_CREEP_COLONY] + M.cnt[Z_SUNKEN] < want_sunk && minerals >= 75 && !cooldown) place(Z_CREEP_COLONY, 8);
 	}
 	// anti-air on enemy air: turrets / cannons (Zerg: hydras handle it)
@@ -1488,8 +1655,10 @@ extern "C" void openbw_bot_frame(void* p) {
 					api->build_addon(h, M.by_type[T_FACTORY]->id, T_MACHINE_SHOP);
 				else if (!can_afford(T_MACHINE_SHOP)) saving = true;   // bank for it (measured: minerals drained <50 forever without this)
 			} else if (is_base(want)) {
-				place(want, 6);                     // scouts the site even before we can pay
-				saving = !can_afford(want); saving_for_base = saving;
+				if (PL.expand_ok) {
+					place(want, 6);                 // scouts the site even before we can pay
+					saving = !can_afford(want); saving_for_base = saving;
+				}
 			} else if (can_afford(want)) {
 				place(want, 13);
 			} else if (gas_cost(want) > 0 && M.cnt[gt] == 0) {
@@ -1497,6 +1666,8 @@ extern "C" void openbw_bot_frame(void* p) {
 				// it is a deadlock (measured: factory 200/100 with gas 0 forever). Take
 				// the refinery/assimilator/extractor first, like any player would.
 				if (can_afford(gt)) place(gt, 0); else saving = true;
+			} else if (gas < gas_cost(want) && minerals >= 150) {
+				// gas-bound step: banking more minerals only idles the production (measured Z3: 300+ floated for a den)
 			} else {
 				saving = true;                      // bank for the pending BO building
 			}
@@ -1548,7 +1719,13 @@ extern "C" void openbw_bot_frame(void* p) {
 			// is only built from spare money.
 			bool urgent = sa - su <= 6;
 			bool comfortable = sa - su <= margin && minerals >= 250;
-			if (sa < 400 && (first_pylon || ((urgent || comfortable) && up == 0)) && minerals >= 100 && (!saving || imminent)) place(st, 11);
+			int up_max = 1;
+			if (L->supply_margin_per_prod > 0 && L->saving >= 2) {
+				// one supply per producer per build time ahead, more than one in flight with many producers
+				if (sa - su <= 6 + prod * 3) urgent = true;
+				up_max = 1 + prod / 4;
+			}
+			if (sa < 400 && (first_pylon || ((urgent || comfortable) && up < up_max)) && minerals >= 100 && (!saving || imminent || urgent)) place(st, 11);
 		}
 	}
 
@@ -1591,7 +1768,7 @@ extern "C" void openbw_bot_frame(void* p) {
 		// level; the trigger is worker count OR floating minerals (Steamhammer's idea).
 		int want_bases = 2 + (b->enemy_expanded ? 1 : 0) + (frame > 12000 ? 1 : 0) + (frame > 20000 ? 1 : 0);
 		if (want_bases > L->max_bases) want_bases = L->max_bases;
-		bool trigger = M.workers >= L->expand_min_workers || (L->expand_float > 0 && minerals >= L->expand_float);
+		bool trigger = PL.expand_ok && (M.workers >= L->expand_min_workers || (L->expand_float > 0 && minerals >= L->expand_float));
 		if (M.bases < want_bases && trigger) { place(base_t, 6); if (!can_afford(base_t)) { saving = true; saving_for_base = true; } }
 	}
 	if (bo_over && !cooldown) {
@@ -1643,23 +1820,41 @@ extern "C" void openbw_bot_frame(void* p) {
 	// placed). Holding from the first tick chained into the next step's look-ahead
 	// and froze probes and zealots for minutes (measured P3 vs Protoss: "save 1 hold
 	// 1" from 1:30 to 3:30, one zealot at 3:00).
-	if (saving && L->saving == 2 && b->bo_step_since >= 0 && frame - b->bo_step_since > 144) hold_workers = true;
+	if (saving && L->saving == 2 && b->bo_step_since >= 0 && frame - b->bo_step_since > 144) {
+		// a building already paid for in the bank (worker on its way): workers keep training from the surplus
+		bool covered = false;
+		if (b->bo_want >= 0 && b->pending_type == b->bo_want) { minerals -= 100; covered = can_afford(b->bo_want); minerals += 100; }
+		if (!covered) hold_workers = true;
+	}
 	// PRESSURE: the enemy already has the bigger army. Units come first -- no
 	// banking for tech or an expansion, no worker hold -- and production capacity
 	// is added before anything else. Measured (botmatch T3 vs the native Protoss
 	// AI): the factory opening sat on 3 marines and one barracks while 6 zealots
 	// walked in at 4:40 and the game was over. A player who scouts that makes
 	// barracks and a bunker, not a Machine Shop.
-	bool pressure = L->rush_defense > 0 && E.str >= 12 && E.str > M.str;   // 3 zealots' worth, and more than we have
+	bool pressure = L->rush_defense > 0 && ((E.str >= 12 && E.str > M.str) || hold);   // 3 zealots' worth, and more than we have
 	if (pressure) {
 		saving = false; saving_for_base = false; hold_workers = false;
+		// HOLD (a one-base timing attack is coming): the first bunker / cannon before more
+		// production, then production up to the plan's cap, then the rest of the static defence
+		int prod_cap = PL.prod_max ? PL.prod_max : 3, sdef = PL.sdef_want ? PL.sdef_want : 1;
 		if (!cooldown) {
 			if (b->race == R_TERRAN) {
-				if (M.cnt[T_BARRACKS] < 3 && can_afford(T_BARRACKS)) place(T_BARRACKS, 13);
-				else if (L->rush_defense >= 2 && M.done[T_BARRACKS] && M.cnt[T_BUNKER] < 1 && can_afford(T_BUNKER)) place(T_BUNKER, 8);
+				if (hold && M.done[T_BARRACKS] && M.cnt[T_BUNKER] < 1 && can_afford(T_BUNKER)) place(T_BUNKER, 8);
+				else if (M.cnt[T_BARRACKS] < prod_cap && can_afford(T_BARRACKS)) place(T_BARRACKS, 13);
+				else if (L->rush_defense >= 2 && M.done[T_BARRACKS] && M.cnt[T_BUNKER] < sdef && can_afford(T_BUNKER)) place(T_BUNKER, 8);
 			} else if (b->race == R_PROTOSS) {
-				if (M.done[P_PYLON] && M.cnt[P_GATEWAY] < 3 && can_afford(P_GATEWAY)) place(P_GATEWAY, 13);
+				if (hold && M.cnt[P_FORGE] == 0 && M.done[P_GATEWAY] && can_afford(P_FORGE)) place(P_FORGE, 13);
+				else if (hold && M.done[P_FORGE] && M.cnt[P_CANNON] < 1 && can_afford(P_CANNON)) place(P_CANNON, 9);
+				else if (M.done[P_PYLON] && M.cnt[P_GATEWAY] < prod_cap && can_afford(P_GATEWAY)) place(P_GATEWAY, 13);
+				else if (hold && M.done[P_FORGE] && M.cnt[P_CANNON] < sdef && can_afford(P_CANNON)) place(P_CANNON, 9);
 			}
+		}
+		// banked gas with a gas tech step waiting: bank minerals for it once production is up (army floor still holds)
+		int bw = b->bo_want, nprod = b->race == R_TERRAN ? M.cnt[T_BARRACKS] : M.cnt[P_GATEWAY];
+		if (L->saving == 2 && b->race != R_ZERG && !b->rush && b->tel_threat == 0 && gas >= 150 && nprod >= 2
+		    && bw >= 0 && gas_cost(bw) > 0 && !is_base(bw) && bw != T_MACHINE_SHOP && b->pending_type != bw) {
+			if (can_afford(bw)) { if (!cooldown) place(bw, 13); } else saving = true;
 		}
 	}
 	// A bunker is only worth its 100 minerals with marines inside: idle marines
@@ -1717,6 +1912,8 @@ extern "C" void openbw_bot_frame(void* p) {
 				else if (M.done[T_STARPORT] && M.cnt[T_SCIENCE_FACILITY] == 0) next = T_SCIENCE_FACILITY;
 				if (b->enemy_cloak && M.done[T_ACADEMY] && M.cnt[T_COMSAT] == 0 && M.by_type[T_CC] && minerals >= 50 && gas >= 50 && api->abi_version >= 5 && api->build_addon && !training(M.by_type[T_CC]))
 					api->build_addon(h, M.by_type[T_CC]->id, T_COMSAT);
+				if (L->edge && M.done[T_ACADEMY] && M.cnt[T_COMSAT] > 0 && M.cnt[T_COMSAT] < M.done[T_CC] && minerals >= 50 && gas >= 50 && api->abi_version >= 5 && api->build_addon && frame - b->last_comsat >= 480)
+					for (int i = 0; i != n; ++i) if (mine[i].type == T_CC && mine[i].completed && !training(&mine[i])) { b->last_comsat = frame; if (api->build_addon(h, mine[i].id, T_COMSAT)) break; }
 				if (b->enemy_cloak && M.cnt[T_ACADEMY] == 0 && M.done[T_BARRACKS] && can_afford(T_ACADEMY) && !cooldown) place(T_ACADEMY, 13);
 				if (M.done[T_STARPORT] && M.cnt[T_CONTROL_TOWER] == 0 && minerals >= 50 && gas >= 50 && api->abi_version >= 4 && api->build_addon && !training(M.by_type[T_STARPORT]))
 					api->build_addon(h, M.by_type[T_STARPORT]->id, T_CONTROL_TOWER);
@@ -1784,6 +1981,11 @@ extern "C" void openbw_bot_frame(void* p) {
 	// ---- 7. production (composition per matchup) -----------------------------
 	int want_workers = L->workers_per_base + (M.bases - 1) * 8 + M.done[gt] * 3;
 	if (want_workers > L->max_workers) want_workers = L->max_workers;
+	if (PL.worker_pct < 100) {   // the plan trades economy for army (HOLD)
+		int w = b->race == R_ZERG ? 18 : want_workers * PL.worker_pct / 100;
+		if (b->race != R_ZERG && w < 16) w = 16;
+		if (w < want_workers) want_workers = w;
+	}
 	if (b->race == R_ZERG) {
 		// larva priority: overlord (supply) > drone (economy) > army by matchup
 		int margin = 4 + M.army / 4;
@@ -1826,7 +2028,7 @@ extern "C" void openbw_bot_frame(void* p) {
 		}
 		if (M.done[Z_POOL] && frame > 7000 && safety < 12) safety = 12;
 		if (L->rush_defense == 0) safety = 0;   // very easy: drones first, always
-		bool army_first = M.str < safety;
+		bool army_first = M.str < safety || hold;
 		// ...and a share of the supply, not only an answer to what was SEEN: under fog
 		// the enemy army is mostly unseen, and "safety" alone left medium / hard Zerg
 		// at 12-23 army supply next to 70 drones (measured ZvP).
@@ -1862,6 +2064,7 @@ extern "C" void openbw_bot_frame(void* p) {
 				if (b->enemy_race == R_TERRAN) { sl = 40; sh = 45; sm = 15; }
 				else if (b->enemy_race == R_ZERG) { sl = 55; sh = 15; sm = 30; }
 				if (b->enemy_air) { int d = sl < 20 ? sl : 20; sl -= d; sh += d; }
+				else if (L->adapt >= 2 && (b->ec & EC_MECH)) { int d = sh < 20 ? sh : 20; sh -= d; sl += d; }   // tanks shred hydras
 				if (!M.done[Z_SPIRE]) { sl += sm; sm = 0; }
 				if (!M.done[Z_HYDRA_DEN]) { sl += sh; sh = 0; }
 				int hl = M.cnt[Z_ZERGLING] + pend_ling, hh = (M.cnt[Z_HYDRA] + pend_hydra) * 2 + lurk_have * 4, hm = (M.cnt[Z_MUTA] + pend_muta) * 4;
@@ -1920,6 +2123,7 @@ extern "C" void openbw_bot_frame(void* p) {
 		// committed push -- and six from 2:00 on)
 		int army_floor = frame > 3000 ? 16 : 0;          // strength: ~8 marines / 4 zealots
 		if (E.str + 8 > army_floor) army_floor = E.str + 8;
+		army_floor += PL.army_floor_add;
 		if (L->rush_defense == 0) army_floor = 0;
 		bool hold_army = saving && !b->rush && M.str >= army_floor;
 		b->tel_rax = hold_army ? 5 : 0;
@@ -1933,7 +2137,7 @@ extern "C" void openbw_bot_frame(void* p) {
 			int mleft = minerals;
 			for (int i = 0; i != n && !hold_army; ++i) {
 				if (mine[i].type != T_FACTORY || !mine[i].completed || queued(mine[i]) || sa - su < 4) continue;
-				bool tank = M.done[T_MACHINE_SHOP] && gas >= 100 && M.cnt[T_TANK] <= M.cnt[T_VULTURE] * 2 + 1;
+				bool tank = M.done[T_MACHINE_SHOP] && gas >= 100 && (M.cnt[T_TANK] <= M.cnt[T_VULTURE] * 2 + 1 || (L->adapt >= 2 && (b->ec & EC_MECH)));
 				if (tank) {
 					if (mleft >= 150) { if (api->train(h, mine[i].id, T_TANK)) mleft -= 150; }
 					else tank_waiting = true;
@@ -1957,7 +2161,7 @@ extern "C" void openbw_bot_frame(void* p) {
 				if (M.done[P_ARCHIVES] && L->micro >= 1 && gas >= 150 && minerals >= 50 && M.cnt[P_HT] < 4 && api->tech_researched(h, me, TECH_PSI_STORM)) {
 					if (api->train(h, mine[i].id, P_HT)) { ++M.cnt[P_HT]; continue; }
 				}
-				bool goon = M.done[P_CORE] && gas >= 50 && (b->enemy_race == R_TERRAN ? M.cnt[P_DRAGOON] < M.cnt[P_ZEALOT] * 3 : M.cnt[P_DRAGOON] < M.cnt[P_ZEALOT]);
+				bool goon = M.done[P_CORE] && gas >= 50 && (gas >= 200 || (b->enemy_race == R_TERRAN ? M.cnt[P_DRAGOON] < M.cnt[P_ZEALOT] * 3 : M.cnt[P_DRAGOON] < M.cnt[P_ZEALOT]));
 				if (dt && minerals >= 125) api->train(h, mine[i].id, P_DT);
 				else if (goon && minerals >= 125) api->train(h, mine[i].id, P_DRAGOON);
 				else api->train(h, mine[i].id, P_ZEALOT);
@@ -2065,6 +2269,38 @@ extern "C" void openbw_bot_frame(void* p) {
 	if (b->race == R_TERRAN && M.done[T_COMSAT] && api->abi_version >= 3 && api->unit_ex)
 		for (int i = 0; i != n; ++i) if (mine[i].type == T_COMSAT && mine[i].completed) { ob_unit_ex ex; if (api->unit_ex(h, mine[i].id, &ex) && ex.energy > comsat_e) comsat_e = ex.energy; }
 	const bool can_scan = comsat_e >= 50;
+	// ---- 7d. re-scouting (adaptation §3.2): one look at 1:00 says nothing about a push at 6:30
+	if (L->rescout && have_enemy_start && frame - b->last_rescout >= 1440) {
+		int32_t age = b->e_info_frame < 0 ? frame : frame - b->e_info_frame;
+		// the timing window 3:30-7:00 is watched every minute at rescout 2, twice at rescout 1; later every `stale`
+		bool window = frame >= 5040 && frame < 10080;
+		bool due = L->rescout >= 2 ? (window ? age >= 1440 : frame >= 10080 && age >= L->stale)
+		                           : window && b->rescouts < 2 && age >= 1440 && frame - b->last_rescout >= 2520;
+		if (due) {
+			bool sent = false;
+			if (frame < 8640 && b->rescouts < 2)   // before 6:00 a worker gets in and out (two at most: each one is mining lost)
+				for (int i = 0; i != n && !sent; ++i) {
+					ob_unit& u = mine[i];
+					if (u.type != wt || !u.completed || &u == scout || &u == builder || worker_busy(u)) continue;
+					{ api->order_move(h, u.id, est_x, est_y); sent = true; }
+				}
+			if (!sent && b->race == R_TERRAN && comsat_e >= (b->enemy_cloak ? 100 : 50) && api->cast_at)
+				for (int i = 0; i != n && !sent; ++i) {
+					ob_unit_ex ex;
+					if (mine[i].type != T_COMSAT || !mine[i].completed || !api->unit_ex(h, mine[i].id, &ex) || ex.energy < 50) continue;
+					sent = api->cast_at(h, mine[i].id, OB_ORDER_SCANNER_SWEEP, est_x, est_y) != 0;
+					if (sent) b->last_scan = frame;
+				}
+			// later only an observer / spare overlord: lone fighters (or workers) walking into the main
+			// just die -- measured: L3 vs T / Z 37 wins of 54 -> 30 when they were sent
+			for (int i = 0; i != n && !sent; ++i) {
+				ob_unit& u = mine[i];
+				if (!u.completed || !u.idle) continue;
+				if (u.type == P_OBSERVER || (u.type == Z_OVERLORD && u.hp >= 150 && M.done[Z_OVERLORD] > 3)) { api->order_move(h, u.id, est_x, est_y); sent = true; }
+			}
+			if (sent) { b->last_rescout = frame; ++b->rescouts; api->log(h, "UA:rescout"); }
+		}
+	}
 	auto is_detector = [&](const ob_unit& u) { return u.completed && (u.type == T_TURRET || u.type == Z_SPORE || u.type == P_CANNON || u.type == T_SCIENCE_VESSEL || u.type == P_OBSERVER || u.type == Z_OVERLORD); };
 	bool ghost_covered = false;
 	if (ghost_now) for (int i = 0; i != n && !ghost_covered; ++i) if (is_detector(mine[i]) && d2(mine[i].x, mine[i].y, b->ghost_x, b->ghost_y) < (int64_t)256 * 256) ghost_covered = true;
@@ -2129,7 +2365,8 @@ extern "C" void openbw_bot_frame(void* p) {
 		}
 		double adx = (have_enemy_start ? est_x : mapw / 2) - front->x, ady = (have_enemy_start ? est_y : maph / 2) - front->y;
 		double al = sqrt(adx * adx + ady * ady); if (al < 1) al = 1;
-		int32_t stage_x = front->x + (int32_t)(adx / al * 288), stage_y = front->y + (int32_t)(ady / al * 288);
+		const int stage_d = hold ? 160 : 288;   // HOLD: right in front of the base, next to the static defence
+		int32_t stage_x = front->x + (int32_t)(adx / al * stage_d), stage_y = front->y + (int32_t)(ady / al * stage_d);
 		if (stage_x < 64) stage_x = 64; if (stage_y < 64) stage_y = 64;
 		if (stage_x > mapw - 64) stage_x = mapw - 64; if (stage_y > maph - 64) stage_y = maph - 64;
 
@@ -2175,7 +2412,7 @@ extern "C" void openbw_bot_frame(void* p) {
 			bool bleeding = b->atk_peak >= 6 && n_out * 2 <= b->atk_peak && E.str * 5 >= b->atk_enemy0 * 4;
 			// hit by what we cannot see, nothing on the way to reveal it and no scan: leave
 			bool blind = ghost_now && b->enemy_cloak && b->ghost_hits >= 2 && !ghost_covered && !can_scan && d2(b->ghost_x, b->ghost_y, cx, cy) < (int64_t)640 * 640;
-			if ((local_bad || global_bad || bleeding || blind) && frame - b->atk_since > 240) {
+			if ((local_bad || global_bad || bleeding || blind || hold) && frame - b->atk_since > 240) {
 				b->defend_until = frame + 600; b->attacking = false; b->last_attack_frame = frame; retreating = true;
 				char s[128]; snprintf(s, sizeof s, "UA:retreat -- %d of ours face %d (army %d vs %d) why %d%d%d%d", n_out, en_near, M.army, E.army, (int)local_bad, (int)global_bad, (int)bleeding, (int)blind); api->log(h, s);
 			} else if (n_out == 0 && n_home_idle < 4 && frame - b->atk_since > 720) {
@@ -2274,10 +2511,16 @@ extern "C" void openbw_bot_frame(void* p) {
 			// sides waiting to be "ahead". So: near the supply cap the army goes
 			// (there is nothing left to wait for), and from ~10 minutes on parity is
 			// enough -- the side with the bigger economy re-maxes faster.
+			if (b->plan == PL_MACRO && M.str >= 40 && M.str * 2 >= E.str * 2 + E.sdef) ahead = true;   // static defence counts half
 			if (su >= 340) ahead = true;
-			else if (frame > 14000 && M.str >= E.str + E.sdef) ahead = true;
+			else if (frame > (L->edge ? 10800 : 14000) && M.str >= E.str + E.sdef) ahead = true;
 			if (!detect_ok && M.str >= wave && ahead) ++b->tel_held_atk;
-			if (!b->rush && b->tel_threat == 0 && M.str >= wave && ahead && detect_ok && frame - b->last_attack_frame >= L->attack_cooldown) {
+			// counter-attack window (§3.7): their wave just broke on our defence -- go now, before it is rebuilt
+			bool punish = b->plan == PL_PUNISH && M.str >= 16 && M.str * 10 >= (E.str + E.sdef) * 12;
+			// after losing fight after fight: wait until clearly ahead
+			if (frame < b->regroup_until && su < 340 && M.str * 10 < (E.str + E.sdef) * 13) ahead = false;
+			if (!hold && !b->rush && b->tel_threat == 0 && detect_ok
+			    && (punish || (M.str >= wave && ahead && frame - b->last_attack_frame >= L->attack_cooldown))) {
 				int32_t ex = 0, ey = 0; bool got = false;
 				if (b->enemy_expanded) {   // hit the enemy's newest base (the one farthest from their start)
 					ob_unit* far_base = nullptr; int64_t bd = -1;
@@ -2483,10 +2726,10 @@ extern "C" void openbw_bot_frame(void* p) {
 	}
 	if (frame % 720 == 0) {
 		char s[320];
-		snprintf(s, sizeof s, "UA f%d L%d %s vs %s bo %d want %d afford %d save %d hold %d cc %d rax %d near %d bord %d wk %d/%d army %d/%d bases %d/%d min %d gas %d sup %d/%d%s%s%s",
+		snprintf(s, sizeof s, "UA f%d L%d %s vs %s bo %d want %d afford %d save %d hold %d cc %d rax %d near %d bord %d wk %d/%d army %d/%d bases %d/%d min %d gas %d sup %d/%d lv %d%s%s%s",
 		         frame, b->level_id, race_name(b->race), race_name(b->enemy_race), b->bo_done, b->bo_want, b->bo_afford, b->bo_saving, b->tel_hold, b->tel_cc, b->tel_rax, b->tel_near, b->builder_order,
 		         M.workers, want_workers, M.army, E.army, M.bases, E.bases,
-		         minerals, gas, su, sa, b->rush ? " RUSH" : "", b->enemy_expanded ? " EXP" : "", b->enemy_air ? " AIR" : "");
+		         minerals, gas, su, sa, M.larvae, b->rush ? " RUSH" : "", b->enemy_expanded ? " EXP" : "", b->enemy_air ? " AIR" : "");
 		api->log(h, s);
 		if (L->micro > 0) {
 			snprintf(s, sizeof s, "UA:army f%d atk %d out %d facing %d target tile (%d,%d) defend_until %d threat %d | abilities siege %d stim %d burrow %d storm %d scan %d | cloak %d ghost hits %d unloads %d held %d",
