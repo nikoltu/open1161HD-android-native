@@ -5,6 +5,7 @@
 #include "data_loading.h"
 #include "korean.h"
 #include "bwgame.h"
+#include "campaign_ctx.h"
 
 namespace bwgame {
 
@@ -228,6 +229,7 @@ struct replay_trailer_t {
 	a_string mods_csv;
 	// qol bit14: (frame, value) of every change of Current Button Set (0x68C14C), before OBMD
 	a_vector<std::pair<uint32_t, uint32_t>> eud_set_log;
+	campaign_ctx_t carry;   // "OBCY": the carry / difficulty a .oecampaign mission started with
 };
 template<typename base_reader_T, bool le>
 inline replay_trailer_t replay_read_qol_trailer(replay_file_reader<base_reader_T, le>& r) {
@@ -252,12 +254,25 @@ inline replay_trailer_t replay_read_qol_trailer(replay_file_reader<base_reader_T
 			t.eud_set_log.emplace_back(f, v);
 		}
 	}
-	if (r.r.left() >= 20 && r.r.template get<uint32_t>() == 0x444D424Fu && r.r.template get<uint32_t>() == 1) {
-		uint64_t lo = r.r.template get<uint32_t>();
-		uint64_t hi = r.r.template get<uint32_t>();
-		uint32_t n = r.r.template get<uint32_t>();
-		t.mod_fp = lo | (hi << 32);
-		if (n <= 4096 && r.r.left() >= n) for (uint32_t i = 0; i != n; ++i) t.mods_csv += (char)r.r.template get<uint8_t>();
+	// "OBCY" then "OBMD" (either may be missing; OBCY is written first)
+	for (int blk = 0; blk != 2 && r.r.left() >= 8; ++blk) {
+		uint32_t magic = r.r.template get<uint32_t>();
+		uint32_t ver = r.r.template get<uint32_t>();
+		if (magic == 0x5943424Fu && ver == 1 && r.r.left() >= 4) {
+			uint32_t n = r.r.template get<uint32_t>();
+			if (n > (16u << 20) || r.r.left() < n) break;
+			a_vector<uint8_t> blob(n);
+			for (uint32_t i = 0; i != n; ++i) blob[i] = r.r.template get<uint8_t>();
+			campaign_ctx_t c;
+			if (c.deserialize(blob.data(), blob.size())) t.carry = std::move(c);
+		} else if (magic == 0x444D424Fu && ver == 1 && r.r.left() >= 12) {
+			uint64_t lo = r.r.template get<uint32_t>();
+			uint64_t hi = r.r.template get<uint32_t>();
+			uint32_t n = r.r.template get<uint32_t>();
+			t.mod_fp = lo | (hi << 32);
+			if (n <= 4096 && r.r.left() >= n) for (uint32_t i = 0; i != n; ++i) t.mods_csv += (char)r.r.template get<uint8_t>();
+			break;
+		} else break;
 	}
 	return t;
 }
@@ -288,6 +303,7 @@ struct replay_state {
 	uint64_t mod_fp = 0;   // G10: from the OBMD trailer
 	a_string mods_csv;
 	a_vector<std::pair<uint32_t, uint32_t>> eud_set_log;   // (frame, Current Button Set) from the trailer
+	campaign_ctx_t carry;   // OBCY: the start of an .oecampaign mission (carry / difficulty); !any() = none
 };
 
 struct replay_functions: action_functions {
@@ -324,7 +340,7 @@ struct replay_functions: action_functions {
 		
 		data_loading::data_reader_le gir(game_info_buffer.data(), game_info_buffer.data() + game_info_buffer.size());
 		
-		gir.get<uint8_t>(); // is broodwar
+		const uint8_t hdr_is_broodwar = gir.get<uint8_t>();
 		auto frame_count = gir.get<uint32_t>();
 		gir.get<uint16_t>(); // campaign id
 		gir.get<uint8_t>(); // command byte ?
@@ -439,6 +455,7 @@ struct replay_functions: action_functions {
 		replay_st.mod_fp = trailer.mod_fp;
 		replay_st.mods_csv = trailer.mods_csv;
 		replay_st.eud_set_log = trailer.eud_set_log;
+		replay_st.carry = trailer.carry;
 		// An OpenBW recording made before the version 2 trailer stored the engine's
 		// own 0-based force in the header (see the use-map-settings note below).
 		const bool own_old_recording = !trailer.has_setup && arr_str(game_name) == "OpenBW Android";
@@ -451,6 +468,7 @@ struct replay_functions: action_functions {
 			st.game->qol.skip_oescript         = !((qol_bits >> 9) & 1);
 			st.game->qol.trigger_pause         = (qol_bits >> 10) & 1;
 			st.game->qol.eud_requirements      = (qol_bits >> 12) & 1;
+			st.game->qol.eud_runtime           = (qol_bits >> 15) & 1;
 			st.game->qol.eud_local_player      = (qol_bits >> 13) & 1 ? (int)((qol_bits >> 16) & 15) : -1;
 			st.game->qol.legacy_trigger_seconds = (trailer.version != 0 || own_old_recording) && !((qol_bits >> 11) & 1);
 			// bit8; a foreign replay comes from the original, which always applies it
@@ -540,7 +558,13 @@ struct replay_functions: action_functions {
 				st.players[i].controller = player_t::controller_computer_game;
 				ai_start_script((int)i, trailer.ai_script[i]);
 			}
+		} else if (!own_old_recording) {
+			// 1.16.1 (0x4ab230 via 0x4abaf0, after the starting units): every computer_game slot, in
+			// slot order, runs the race's melee script. The gate is 0x4abaf0's, on the header rules.
+			const auto& hr = replay_st.header_rules;
+			if ((hr[6] == 1 || hr[6] == 3) && (hr[0] || hr[4] || hr[10])) ai_start_melee_scripts(hdr_is_broodwar != 0);
 		}
+		if (trailer.carry.any()) apply_campaign_ctx(trailer.carry);
 		
 		std::array<int, 8> source_colors;
 		for (size_t i = 0; i != 8; ++i) {

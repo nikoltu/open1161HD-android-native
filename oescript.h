@@ -14,7 +14,7 @@
 namespace bwgame {
 namespace oescript {
 
-enum { bytecode_version = 1, api_version = 3, step_budget = 100000, frame_budget = 2000000, max_text = 65536, max_queue = 100000,
+enum { bytecode_version = 1, api_version = 4, step_budget = 100000, frame_budget = 2000000, max_text = 65536, max_queue = 100000,
 	max_raised = 10000 };
 
 enum op_t {
@@ -39,25 +39,29 @@ enum fn_t {
 	fn_ability_set_cooldown, fn_ability_cast, fn_ability_cast_at, fn_ability_cast_on, fn_signal_send, fn_context_owner,
 	fn_context_type, fn_context_x, fn_context_y, fn_context_value, fn_location_set_center,
 	ev_signal_received, ev_hero_leveled,
+	// API 4: campaign carry, presentation, difficulty.
+	fn_persist_get, fn_persist_set, fn_campaign_next, fn_cinematic_play, fn_music_play, fn_camera_pan, fn_camera_follow, fn_difficulty,
 	fn_count
 };
 
 // Parameter count and whether a value is returned, by OeApi id.
 static const int fn_params[fn_count] = {1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 1, 2, 4, 3, 4, 5, 3, 1, 2, 1, 1, 2, 2, 2, 1, 0, 0, 1, 1, 3, 2, 1, 1,
 	4, 5, 5, 5, 5, 4, 1, 3, 2, 3, 2, 2, 2, 3, 0, 2, 2, 1, 1, 3, 3, 2, 2, 1,
-	4, 4, 2, 2, 2, 4, 5, 4, 3, 5, 3, 3, 3, 5, 4, 5, 7, 2, 0, 0, 0, 0, 0, 3, 2, 2};
+	4, 4, 2, 2, 2, 4, 5, 4, 3, 5, 3, 3, 3, 5, 4, 5, 7, 2, 0, 0, 0, 0, 0, 3, 2, 2,
+	1, 2, 1, 1, 2, 2, 1, 0};
 static const bool fn_returns[fn_count] = {true, false, false, false, false, false, true, true, false, false, true, false, false, true,
 	false, false, false, true, false, false, false, false, false, false, true, true, false, false, false, false, false, false, false,
 	true, false, false, false, false, false, true, false, true, false, true, false, true, false, false, false, false, false, true, false,
 	false, false, false, false,
 	false, false, true, true, true, false, true, true, true, false, true, true, true, false, true, true, true, false, true, true,
-	true, true, true, false, false, false};
+	true, true, true, false, false, false,
+	true, false, false, false, false, false, false, true};
 
 inline bool is_event(int id) {
-	return (id >= ev_game_started && id <= ev_switch_changed) || (id >= ev_unit_left && id <= ev_player_left) || id >= ev_signal_received;
+	return (id >= ev_game_started && id <= ev_switch_changed) || (id >= ev_unit_left && id <= ev_player_left) || (id >= ev_signal_received && id <= ev_hero_leveled);
 }
 // The API version that introduced an id; the .obc header's api is the highest one a script uses.
-inline int since(int id) { return id < fn_units_remove ? 1 : id < fn_hero_add_xp ? 2 : 3; }
+inline int since(int id) { return id < fn_units_remove ? 1 : id < fn_hero_add_xp ? 2 : id < fn_persist_get ? 3 : 4; }
 
 inline const char* unit_name(int id) {
 	static const char* const names[228] = {
@@ -302,6 +306,12 @@ struct runtime {
 	uint32_t humans = 0;     // players 0-7 still in the game as people
 	// API 3: signals and level-ups waiting for the script; only API 3 programs serialize as version 3.
 	bool v3 = false;
+	// API 4: carried-in values, values the script set (written to carry.json), the next-mission override and the launcher's
+	// difficulty; only API 4 programs serialize as version 4.
+	bool v4 = false;
+	a_map<a_string, int64_t> persist_in, persist_out;
+	a_string next_mission;
+	int32_t difficulty = 0;
 	a_vector<raised_event> raised;
 	size_t raised_early = 0; // queued before this frame's simulation ran (set every frame, not saved)
 
@@ -315,7 +325,7 @@ struct runtime {
 		auto u32 = [&](uint32_t v) { for (int i = 0; i != 4; ++i) o.push_back((uint8_t)(v >> (8 * i))); };
 		auto i64 = [&](int64_t v) { u32((uint32_t)(uint64_t)v); u32((uint32_t)((uint64_t)v >> 32)); };
 		auto str = [&](const a_string& s) { u32((uint32_t)s.size()); o.insert(o.end(), s.begin(), s.end()); };
-		u32(v3 ? 3 : ext ? 2 : 1);
+		u32(v4 ? 4 : v3 ? 3 : ext ? 2 : 1);
 		u32((active ? 1 : 0) | (started ? 2 : 0) | (ended ? 4 : 0) | (v3 && ext ? 8 : 0));
 		u32((uint32_t)frame);
 		u32((uint32_t)timers.size());
@@ -352,6 +362,14 @@ struct runtime {
 				u32((uint32_t)e.ctx.owner); u32((uint32_t)e.ctx.type); u32((uint32_t)e.ctx.x); u32((uint32_t)e.ctx.y); u32((uint32_t)e.ctx.value);
 			}
 		}
+		if (v4) {
+			u32((uint32_t)difficulty);
+			str(next_mission);
+			u32((uint32_t)persist_in.size());
+			for (auto& v : persist_in) { str(v.first); i64(v.second); }
+			u32((uint32_t)persist_out.size());
+			for (auto& v : persist_out) { str(v.first); i64(v.second); }
+		}
 		return o;
 	}
 	bool deserialize(const uint8_t* p, size_t size) {
@@ -374,9 +392,10 @@ struct runtime {
 		auto count = [&]() -> uint32_t { uint32_t n = u32(); if (n > (uint32_t)(e - p)) { bad = true; return 0; } return n; };
 		runtime r;
 		uint32_t version = u32();
-		if (version < 1 || version > 3) return false;
+		if (version < 1 || version > 4) return false;
 		uint32_t f = u32();
-		r.v3 = version == 3;
+		r.v3 = version >= 3;
+		r.v4 = version == 4;
 		r.ext = version == 2 || (r.v3 && (f & 8));
 		r.active = f & 1; r.started = (f & 2) != 0; r.ended = (f & 4) != 0;
 		r.frame = (int32_t)u32();
@@ -414,6 +433,12 @@ struct runtime {
 				e.ctx.owner = (int32_t)u32(); e.ctx.type = (int32_t)u32(); e.ctx.x = (int32_t)u32(); e.ctx.y = (int32_t)u32(); e.ctx.value = (int32_t)u32();
 				r.raised.push_back(std::move(e));
 			}
+		}
+		if (r.v4) {
+			r.difficulty = (int32_t)u32();
+			r.next_mission = str();
+			for (uint32_t n = count(), i = 0; i != n && !bad; ++i) { a_string k = str(); r.persist_in[k] = i64(); }
+			for (uint32_t n = count(), i = 0; i != n && !bad; ++i) { a_string k = str(); r.persist_out[k] = i64(); }
 		}
 		if (bad) return false;
 		r.objectives_version = objectives_version + 1;
@@ -613,7 +638,7 @@ struct machine {
 		}
 		case CALL: {
 			int32_t f = arg(r);
-			if (f < 0 || f >= fn_count || is_event(f)) fault("no such function " + num(f));
+			if (f < 0 || f >= fn_count || is_event(f) || (f >= fn_persist_get && prog.api < 4)) fault("no such function " + num(f));
 			a_vector<value> a((size_t)fn_params[f]);
 			for (size_t i = a.size(); i-- > 0;) a[i] = pop(r);
 			value res = call(f, a);
@@ -1139,6 +1164,32 @@ struct machine {
 		case fn_context_x: return value::of_int(ctx.x);
 		case fn_context_y: return value::of_int(ctx.y);
 		case fn_context_value: return value::of_int(ctx.value);
+		case fn_persist_get: {
+			auto i = rt.persist_in.find(need_str(a[0]));
+			return value::of_int(i == rt.persist_in.end() ? 0 : i->second);
+		}
+		case fn_persist_set: {
+			const a_string& id = need_str(a[0]);
+			if (id.empty() || id.size() > 64) fault("persist names are 1-64 characters");
+			int64_t v = need_int(a[1]);
+			if (rt.persist_out.size() >= 256 && !rt.persist_out.count(id)) fault("too many persist values: stopped");
+			rt.persist_out[id] = v;
+			log("persist " + num(v) + " " + id);
+			return value();
+		}
+		case fn_campaign_next: {
+			const a_string& id = need_str(a[0]);
+			if (id.size() > 64) fault("mission ids are at most 64 characters");
+			rt.next_mission = id;
+			log("campaign.next " + id);
+			return value();
+		}
+		case fn_cinematic_play: host.oes_present(0, need_str(a[0]), 0, 0); return value();
+		case fn_music_play: host.oes_present(1, need_str(a[0]), (a[1].t == 5 ? a[1].i != 0 : a[1].t == 0 ? false : need_int(a[1]) != 0) ? 1 : 0, 0); return value();
+		case fn_camera_pan: host.oes_present(2, a_string(), (int)std::max<int64_t>(-1000000, std::min<int64_t>(1000000, need_int(a[0]))),
+			(int)std::max<int64_t>(-1000000, std::min<int64_t>(1000000, need_int(a[1])))); return value();
+		case fn_camera_follow: host.oes_present(3, a_string(), unit_type(a[0]), 0); return value();
+		case fn_difficulty: return value::of_int(rt.difficulty);
 		case fn_location_set_center: {
 			int which = location(a[0]);
 			int64_t x = need_int(a[1]), y = need_int(a[2]);
@@ -1154,6 +1205,7 @@ struct machine {
 	void start() {
 		rt.started = true;
 		rt.v3 = prog.api >= 3;
+		rt.v4 = prog.api >= 4;
 		rt.frame = 0;
 		for (size_t i = 0; i != 256; ++i) rt.switches_seen[i] = host.oes_switch((int)i);
 		rt.kills.clear();

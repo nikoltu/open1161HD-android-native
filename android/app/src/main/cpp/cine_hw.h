@@ -28,5 +28,5 @@ void close(decoder* d);
 // and device-specific (UBWC/tiled) output, so this is robust on every SoC. Blocks
 // the calling thread until the clip finishes or is skipped. Returns true if played.
 namespace cine_java {
-bool play(const uint8_t* webm, size_t size, const char* tmp_dir);
+bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable = true);
 }

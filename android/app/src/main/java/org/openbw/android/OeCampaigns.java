@@ -35,12 +35,36 @@ final class OeCampaigns {
     static final String PREFIX = "oec:";
 
     static final class Episode { String id, title; int race; }
-    static final class Mission { String id, episode, title, code, map, description; int race, player; }
-    static final class Edge { String from, event, to; int priority; }
+    static final class Mission {
+        String id, episode, title, code, map, description;
+        int race, player;
+        final Map<String, String> mapByDifficulty = new HashMap<>();
+        /** schema 2 presentation (2.2), parsed for the cinematics / music work (V6b); empty when absent. */
+        String intro = "", outro = "", musicTrack = "";
+        boolean introSkippable = true, outroSkippable = true, musicLoop = true;
+    }
+    static final class Edge {
+        String from, event, to;
+        int priority;
+        /** schema 2 (2.3): cinematic shown on this edge, and what is carried to the next mission (3). */
+        String cinematic = "";
+        boolean cinematicSkippable = true, carryResources, carryUpgrades, carryHeroes;
+        final List<String> carryVars = new ArrayList<>();
+        /** The engine's --oec-carry-mask: 1 resources, 2 upgrades / tech, 4 heroes, 8 persist variables. */
+        int carryMask() { return (carryResources ? 1 : 0) | (carryUpgrades ? 2 : 0) | (carryHeroes ? 4 : 0) | (carryVars.isEmpty() ? 0 : 8); }
+    }
     static final class Campaign {
         String id = "", title = "", author = "", description = "", entry = "";
-        int version;
+        int version, schema = 1;
         File dir;
+        /** schema 2; all empty / -1 for schema 1. */
+        boolean needsNewer;
+        String cover = "", endingText = "", endingCinematic = "";
+        int houseQol = -1;
+        boolean houseLock;
+        final List<String[]> requiresMods = new ArrayList<>();   // {id, minVersion or ""}
+        final List<String[]> difficulties = new ArrayList<>();   // {id, title}; first = default
+        JSONObject i18n;
         final List<Episode> episodes = new ArrayList<>();
         final List<Mission> missions = new ArrayList<>();
         final List<Edge> edges = new ArrayList<>();
@@ -50,6 +74,12 @@ final class OeCampaigns {
             return null;
         }
         File mapFile(Mission m) { return new File(dir, m.map); }
+        /** The map for a difficulty id; falls back to the mission's own map (unknown / unsafe variant). */
+        File mapFile(Mission m, String difficulty) {
+            String v = difficulty == null ? null : m.mapByDifficulty.get(difficulty);
+            return v == null || unsafe(v) ? mapFile(m) : new File(dir, v);
+        }
+        String defaultDifficulty() { return difficulties.isEmpty() ? "" : difficulties.get(0)[0]; }
         String key(String missionId) { return PREFIX + id + "/" + missionId; }
 
         /** The edge taken on `event` ("victory" / "defeat"): lowest priority first, as the editor shows it.
@@ -82,7 +112,8 @@ final class OeCampaigns {
     static Campaign parse(String json) throws JSONException {
         JSONObject o = new JSONObject(json);
         Campaign c = new Campaign();
-        if (o.optInt("schema", 1) != 1) throw new JSONException("campaign schema " + o.optInt("schema") + " is newer than this game");
+        c.schema = o.optInt("schema", 1);
+        c.needsNewer = c.schema > 2;
         c.id = o.optString("id", "");
         c.version = o.optInt("version", 1);
         c.title = o.optString("title", "");
@@ -110,6 +141,17 @@ final class OeCampaigns {
             m.description = x.optString("description", "");
             m.race = x.optInt("race", 1);
             m.player = x.optInt("player", 0);
+            JSONObject mbd = c.schema >= 2 ? x.optJSONObject("mapByDifficulty") : null;
+            if (mbd != null) {
+                java.util.Iterator<String> it = mbd.keys();
+                while (it.hasNext()) { String k = it.next(); String v = mbd.optString(k, ""); if (!v.isEmpty()) m.mapByDifficulty.put(k, v); }
+            }
+            if (c.schema >= 2) {
+                JSONObject io = x.optJSONObject("intro"), oo = x.optJSONObject("outro"), mo = x.optJSONObject("music");
+                if (io != null) { m.intro = io.optString("video", ""); m.introSkippable = io.optBoolean("skippable", true); }
+                if (oo != null) { m.outro = oo.optString("video", ""); m.outroSkippable = oo.optBoolean("skippable", true); }
+                if (mo != null) { m.musicTrack = mo.optString("track", ""); m.musicLoop = mo.optBoolean("loop", true); }
+            }
             c.missions.add(m);
         }
         a = o.optJSONArray("edges");
@@ -120,9 +162,127 @@ final class OeCampaigns {
             e.event = x.optString("event", "victory");
             e.to = x.optString("to", "");
             e.priority = x.optInt("priority", 0);
+            if (c.schema >= 2) {
+                JSONObject ci = x.optJSONObject("cinematic"), ca = x.optJSONObject("carry");
+                if (ci != null) { e.cinematic = ci.optString("video", ""); e.cinematicSkippable = ci.optBoolean("skippable", true); }
+                if (ca != null) {
+                    e.carryResources = ca.optBoolean("resources", false);
+                    e.carryUpgrades = ca.optBoolean("upgrades", false);
+                    e.carryHeroes = ca.optBoolean("heroes", false);
+                    JSONArray va = ca.optJSONArray("vars");
+                    for (int k = 0; va != null && k < va.length(); ++k) {
+                        String n = va.optString(k, "");
+                        if (!n.isEmpty() && n.length() <= 64 && n.indexOf(',') < 0) e.carryVars.add(n);
+                    }
+                }
+            }
             c.edges.add(e);
         }
+        if (c.schema >= 2) {
+            c.cover = o.optString("cover", "");
+            c.i18n = o.optJSONObject("i18n");
+            JSONObject hr = o.optJSONObject("houseRules");
+            if (hr != null && hr.has("qol")) { c.houseQol = hr.optInt("qol", 0) & 0x7F; c.houseLock = hr.optBoolean("lock", false); }
+            JSONObject en = o.optJSONObject("ending");
+            if (en != null) { c.endingText = en.optString("text", ""); c.endingCinematic = en.optString("cinematic", ""); }
+            a = o.optJSONArray("requiresMods");
+            for (int i = 0; a != null && i < a.length(); ++i) {
+                JSONObject x = a.optJSONObject(i);
+                if (x != null && !x.optString("id", "").isEmpty()) c.requiresMods.add(new String[]{x.optString("id"), x.optString("minVersion", "")});
+            }
+            a = o.optJSONArray("difficulties");
+            for (int i = 0; a != null && i < a.length(); ++i) {
+                JSONObject x = a.optJSONObject(i);
+                if (x != null && !x.optString("id", "").isEmpty()) c.difficulties.add(new String[]{x.optString("id"), x.optString("title", x.optString("id"))});
+            }
+        }
         return c;
+    }
+
+    /** Overlays the i18n block for `lang` onto the texts; a missing language or key keeps the base text. */
+    static void localize(Campaign c, String lang) {
+        JSONObject t = c.i18n == null || lang == null ? null : c.i18n.optJSONObject(lang);
+        if (t == null) return;
+        c.title = t.optString("title", c.title);
+        c.description = t.optString("description", c.description);
+        c.endingText = t.optString("ending", c.endingText);
+        JSONObject eps = t.optJSONObject("episodes"), ms = t.optJSONObject("missions");
+        if (eps != null) for (Episode e : c.episodes) e.title = eps.optString(e.id, e.title);
+        if (ms != null) for (Mission m : c.missions) {
+            JSONObject x = ms.optJSONObject(m.id);
+            if (x != null) { m.title = x.optString("title", m.title); m.description = x.optString("description", m.description); }
+        }
+    }
+
+    /** "bundle:<rel>" -> the file inside the installed campaign dir; null when not a bundle ref, unsafe, or missing. */
+    static File bundleFile(Campaign c, String ref) {
+        if (ref == null || !ref.startsWith("bundle:") || c.dir == null) return null;
+        String rel = ref.substring(7);
+        if (unsafe(rel)) return null;
+        File f = new File(c.dir, rel);
+        try {
+            if (!f.getCanonicalPath().startsWith(c.dir.getCanonicalPath() + File.separator)) return null;
+        } catch (IOException e) { return null; }
+        return f.isFile() ? f : null;
+    }
+
+    /** Dotted numeric versions ("1.2.10" > "1.2.9"); non-numeric parts compare as 0. */
+    static int cmpVersion(String a, String b) {
+        String[] x = a.split("\\."), y = b.split("\\.");
+        for (int i = 0; i < Math.max(x.length, y.length); ++i) {
+            int p = i < x.length ? num(x[i]) : 0, q = i < y.length ? num(y[i]) : 0;
+            if (p != q) return p < q ? -1 : 1;
+        }
+        return 0;
+    }
+    private static int num(String s) {
+        int n = 0, i = 0;
+        while (i < s.length() && Character.isDigit(s.charAt(i)) && n < 100000000) n = n * 10 + (s.charAt(i++) - '0');
+        return n;
+    }
+
+    /** Debug-path parser check (no JVM test source set exists); returns the failures, empty = ok. */
+    static List<String> selfCheck() {
+        List<String> f = new ArrayList<>();
+        try {
+            Campaign v1 = parse("{\"schema\":1,\"id\":\"a\",\"cover\":\"bundle:c.png\",\"difficulties\":[{\"id\":\"e\"}],\"houseRules\":{\"qol\":6}}");
+            if (!v1.cover.isEmpty() || !v1.difficulties.isEmpty() || v1.houseQol != -1 || v1.needsNewer) f.add("schema 1 read schema 2 fields");
+            Campaign v2 = parse("{\"schema\":2,\"id\":\"a\",\"title\":\"T\",\"cover\":\"bundle:c.png\",\"x\":1,"
+                + "\"difficulties\":[{\"id\":\"e\",\"title\":\"Easy\"},{\"id\":\"h\"}],\"houseRules\":{\"qol\":6,\"lock\":true},"
+                + "\"requiresMods\":[{\"id\":\"m\",\"minVersion\":\"1.2\"}],\"ending\":{\"text\":\"End\"},"
+                + "\"i18n\":{\"lt\":{\"title\":\"Pav\"}},"
+                + "\"missions\":[{\"id\":\"m1\",\"map\":\"missions/a.scx\",\"mapByDifficulty\":{\"h\":\"missions/b.scx\"}}]}");
+            if (v2.difficulties.size() != 2 || v2.houseQol != 6 || !v2.houseLock || v2.requiresMods.size() != 1 || !"End".equals(v2.endingText)) f.add("schema 2 fields");
+            Mission m = v2.mission("m1");
+            if (m == null || !"missions/b.scx".equals(m.mapByDifficulty.get("h"))) f.add("mapByDifficulty");
+            v2.dir = new File("x");
+            if (m != null && (!v2.mapFile(m, "h").getPath().endsWith("b.scx") || !v2.mapFile(m, "zz").getPath().endsWith("a.scx"))) f.add("mapFile(difficulty)");
+            Campaign v2c = parse("{\"schema\":2,\"id\":\"c\",\"missions\":[{\"id\":\"m1\",\"intro\":{\"video\":\"smk/a\",\"skippable\":false},\"music\":{\"track\":\"music/x.wav\",\"loop\":false}}],"
+                + "\"edges\":[{\"from\":\"m1\",\"to\":\"m2\",\"cinematic\":{\"video\":\"smk/b\"},\"carry\":{\"resources\":true,\"heroes\":true,\"vars\":[\"score\"]}}]}");
+            Mission cm1 = v2c.mission("m1");
+            if (cm1 == null || !"smk/a".equals(cm1.intro) || cm1.introSkippable || !"music/x.wav".equals(cm1.musicTrack) || cm1.musicLoop) f.add("mission presentation");
+            if (v2c.edges.size() != 1 || v2c.edges.get(0).carryMask() != 13 || !"smk/b".equals(v2c.edges.get(0).cinematic)) f.add("edge carry");
+            Campaign v1c = parse("{\"schema\":1,\"id\":\"c\",\"edges\":[{\"from\":\"m1\",\"to\":\"m2\",\"carry\":{\"resources\":true}}]}");
+            if (v1c.edges.get(0).carryMask() != 0) f.add("schema 1 carry ignored");
+            localize(v2, "lt");
+            if (!"Pav".equals(v2.title)) f.add("i18n");
+            localize(v2, "xx");
+            if (!"Pav".equals(v2.title)) f.add("i18n fallback");
+            if (!parse("{\"schema\":3,\"id\":\"a\"}").needsNewer) f.add("schema 3 flag");
+            if (cmpVersion("1.2.10", "1.2.9") <= 0 || cmpVersion("1.0", "1") != 0) f.add("cmpVersion");
+            if (bundleFile(v2, "bundle:../x") != null || bundleFile(v2, "bundle:/x") != null || bundleFile(v2, "bundle:a:b") != null) f.add("bundle path guard");
+        } catch (JSONException e) {
+            f.add("parse threw " + e.getMessage());
+        }
+        return f;
+    }
+
+    static final long MAX_COVER = 4L << 20;
+    private static boolean pngWithin(byte[] b, int max) {
+        if (b.length < 24 || (b[0] & 0xff) != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G') return false;
+        long w = ((b[16] & 0xffL) << 24) | ((b[17] & 0xff) << 16) | ((b[18] & 0xff) << 8) | (b[19] & 0xff);
+        long h = ((b[20] & 0xffL) << 24) | ((b[21] & 0xff) << 16) | ((b[22] & 0xff) << 8) | (b[23] & 0xff);
+        return w > 0 && h > 0 && w <= max && h <= max;
     }
 
     private static boolean unsafe(String n) {
@@ -188,6 +348,14 @@ final class OeCampaigns {
             }
             for (Edge e : k.edges) if (!e.to.isEmpty() && k.mission(e.to) == null) err.add("An edge leads to a missing mission (" + e.to + ")");
             if (k.mission(k.entry) == null) err.add("The first mission is not in the bundle");
+            for (Mission m : k.missions)
+                for (String v : m.mapByDifficulty.values()) if (unsafe(v) || !files.containsKey(v)) err.add(m.title + ": its difficulty map " + v + " is not in the bundle");
+            if (!k.cover.isEmpty()) {
+                byte[] png = k.cover.startsWith("bundle:") && !unsafe(k.cover.substring(7)) ? files.get(k.cover.substring(7)) : null;
+                if (png == null) err.add("The cover is not a bundle: file in the bundle");
+                else if (png.length > MAX_COVER) err.add("The cover is too big");
+                else if (!pngWithin(png, 1024)) err.add("The cover is not a PNG of at most 1024 px");
+            }
         } catch (JSONException e) {
             err.add("campaign.json: " + e.getMessage());
         }
@@ -253,6 +421,7 @@ final class OeCampaigns {
             try {
                 Campaign c = parse(new String(readFile(new File(dir, "campaign.json")), StandardCharsets.UTF_8));
                 c.dir = dir;
+                localize(c, S.language());
                 r.add(c);
             } catch (IOException | JSONException ignored) {
             }
@@ -331,7 +500,9 @@ final class OeCampaigns {
         String[] r = null;
         try {
             String[] l = new String(readFile(f), StandardCharsets.UTF_8).split("\n");
-            if (l.length >= 2) r = new String[]{l[0].trim(), l[1].trim()};
+            // a third line is the script's campaign.next override
+            if (l.length >= 3 && !l[2].trim().isEmpty()) r = new String[]{l[0].trim(), l[1].trim(), l[2].trim()};
+            else if (l.length >= 2) r = new String[]{l[0].trim(), l[1].trim()};
         } catch (IOException ignored) {
         }
         f.delete();

@@ -672,6 +672,8 @@ final class S {
           "(no mods - import a .zip or set a repository address)");
         p("(nėra aprašymo)", "(no description)");
         p("Importuoti", "Imported");
+        p("Aukštyn", "Up One Level");
+        p("Žemėlapių nėra — importuokite .scm / .scx failus", "No maps — import .scm / .scx files");
         p("Klasikiniai (SC) — 2–4 žaidėjų", "Classic (SC) - 2-4 players");
         p("Klasikiniai (SC) — 5–8 žaidėjų", "Classic (SC) - 5-8 players");
         p("(nėra %d+ žaidėjų žemėlapių — importuokite arba mažinkite žaidėjų skaičių)",
@@ -748,6 +750,9 @@ final class S {
         p("Kampanijos failai ir jos progresas bus ištrinti. Išsaugoti žaidimai lieka, bet juos įkelti pavyks tik vėl importavus šią kampaniją.",
           "The campaign's files and its progress will be deleted. Saved games stay, but they load only after you import this campaign again.");
         p("Importuota kampanija", "Imported campaign");
+        p("Reikia naujesnio open1161HD", "Needs a newer open1161HD");
+        p("Reikia modo %s", "Needs mod %s");
+        p("Sunkumas", "Difficulty");
         p("rasę nustato žemėlapis", "race set by the map");
         p("Pilkas rases nustato žemėlapis — jų pakeisti negalima.", "The map sets the greyed-out races; they cannot be changed.");
         p("žemėlapio nustatymai", "map settings");
@@ -964,6 +969,8 @@ final class S {
         p("Grupinis rally", "Group rally");
         p(">12 pažymėjimas", ">12 selection");
         p("Auto-darbininkai", "Auto-worker");
+        p("EUD žemėlapiai", "EUD maps");
+        p("EUD žemėlapiai — atmintis kaip SC:R (eudplib žemėlapiams)", "EUD maps — memory as in SC:R (for eudplib maps)");
         p("žemėlapiai", "maps");
         p("ikonos", "icons");
         p("animacijos", "animations");

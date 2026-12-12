@@ -551,6 +551,7 @@ struct replay_saver_state {
 	uint64_t mod_fp = 0;
 	a_string mods_csv;
 	a_vector<std::pair<uint32_t, uint32_t>> eud_set_log;   // (frame, 0x68C14C) changes; qol bit14 + a trailer section
+	campaign_ctx_t carry;   // OBCY trailer block: carry / difficulty an .oecampaign mission started with (!any() = none)
 	std::array<uint32_t, 8> ai_script{};
 	std::array<std::array<uint8_t, 12>, 12> alliances{};
 	std::array<uint32_t, 12> shared_vision{};
@@ -701,7 +702,7 @@ struct replay_saver_functions {
 		// "OBQL" magic, version 1, qol bitmask. replay.h reads it back only when
 		// the bytes are there, so vanilla replays are untouched.
 		const bool has_set_log = !replay_saver_st.eud_set_log.empty();
-		if (replay_saver_st.qol_bits || replay_saver_st.has_setup || replay_saver_st.mod_fp || has_set_log) {
+		if (replay_saver_st.qol_bits || replay_saver_st.has_setup || replay_saver_st.mod_fp || has_set_log || replay_saver_st.carry.any()) {
 			w.template put<uint32_t>(0x4C51424Fu); // 'O','B','Q','L' little-endian
 			w.template put<uint32_t>(replay_saver_st.has_setup ? 2 : 1);
 			w.template put<uint32_t>(replay_saver_st.qol_bits | (has_set_log ? 16384u : 0u));
@@ -713,6 +714,14 @@ struct replay_saver_functions {
 			if (has_set_log) {
 				w.template put<uint32_t>((uint32_t)replay_saver_st.eud_set_log.size());
 				for (auto& e : replay_saver_st.eud_set_log) { w.template put<uint32_t>(e.first); w.template put<uint32_t>(e.second); }
+			}
+			// "OBCY", version 1, length + campaign_ctx_t blob (before OBMD)
+			if (replay_saver_st.carry.any()) {
+				auto blob = replay_saver_st.carry.serialize();
+				w.template put<uint32_t>(0x5943424Fu); // 'O','B','C','Y'
+				w.template put<uint32_t>(1);
+				w.template put<uint32_t>((uint32_t)blob.size());
+				for (uint8_t b : blob) w.template put<uint8_t>(b);
 			}
 			// G10: "OBMD", version 1, fingerprint (lo, hi), mod ids (u32 length + bytes).
 			if (replay_saver_st.mod_fp) {

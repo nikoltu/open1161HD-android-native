@@ -295,7 +295,7 @@ void close(decoder* d) {
 // unlike the native CPU-readback path above. Blocks the calling (game) thread until
 // the clip finishes or is skipped.
 namespace cine_java {
-bool play(const uint8_t* webm, size_t size, const char* tmp_dir) {
+bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable) {
 	if (!webm || !size || !tmp_dir) return false;
 	std::string path = std::string(tmp_dir) + "/cine_play.webm";
 	{
@@ -310,10 +310,10 @@ bool play(const uint8_t* webm, size_t size, const char* tmp_dir) {
 	bool ok = false;
 	if (env && act) {
 		jclass cls = env->GetObjectClass(act);
-		jmethodID mid = cls ? env->GetMethodID(cls, "playCinematic", "(Ljava/lang/String;)Z") : nullptr;
+		jmethodID mid = cls ? env->GetMethodID(cls, "playCinematic", "(Ljava/lang/String;Z)Z") : nullptr;
 		if (mid) {
 			jstring jp = env->NewStringUTF(path.c_str());
-			ok = env->CallBooleanMethod(act, mid, jp) == JNI_TRUE;
+			ok = env->CallBooleanMethod(act, mid, jp, (jboolean)(skippable ? JNI_TRUE : JNI_FALSE)) == JNI_TRUE;
 			env->DeleteLocalRef(jp);
 		} else {
 			CLOG("cine_java: playCinematic method not found");

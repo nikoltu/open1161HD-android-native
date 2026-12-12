@@ -4,6 +4,7 @@
 // editor's field table and given stable runtime indices in their own space (custom
 // unit / building types from 256 up, sorted by namespaced id: 228-232 are None and the
 // trigger unit groups). to_engine() turns them into the engine's ext_unit_def list.
+#include <array>
 #include "mini_json.h"
 #include <algorithm>
 #include <cstdlib>
@@ -328,6 +329,27 @@ void to_engine(const registry& r, Vec& out) {
 		for (int a : ability_refs(r, d)) e.abilities.push_back(a);
 		e.hotkey = d.str("hotkey").c_str();
 		out.push_back(std::move(e));
+	}
+}
+
+// Unit / building voice files (voice.ready, what, yes, pissed, attack, death -> slots 0..5) by custom type id.
+// Presentation only: the engine never sees them. Only .wav plays; anything else stays the parent's lines.
+template<typename Map>
+void to_ui_voices(const registry& r, Map& out) {
+	out.clear();
+	if (!r.errors.empty()) return;
+	static const char* keys[6] = {"voice.ready", "voice.what", "voice.yes", "voice.pissed", "voice.attack", "voice.death"};
+	for (auto& d : r.defs) {
+		if (d.kind != k_unit && d.kind != k_building) continue;
+		std::array<std::string, 6> v;
+		bool any = false;
+		for (int k = 0; k != 6; ++k) {
+			std::string s = d.str(keys[k]);
+			std::string low = s;
+			for (auto& c : low) c = (char)tolower((unsigned char)c);
+			if (low.size() > 4 && low.compare(low.size() - 4, 4, ".wav") == 0) { v[(size_t)k] = s; any = true; }
+		}
+		if (any) out[d.index] = v;
 	}
 }
 

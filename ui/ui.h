@@ -18,6 +18,7 @@
 #include "webm.h"
 #include "vp9_inter_pixels.h"
 #include "diag.h"   // in-engine bug-catcher (DIAG); read-only, runtime-gated
+#include "diag_detect.h"
 #include "kbm_defaults.h"
 #include "oe_extensions.h" // mod ability icon syntax and the modicon self-test registry
 #include "classic_objectives.h" // G12: Campaign Studio objective state (read-only)
@@ -971,7 +972,61 @@ struct ui_functions: ui_util_functions {
 	uint32_t ui_sound_rng = 0x9e3779b9u;
 	int ui_rand(int n) { ui_sound_rng = ui_sound_rng * 1103515245u + 12345u; return n <= 0 ? 0 : (int)((ui_sound_rng >> 16) % (uint32_t)n); }
 
-	void play_unit_response(const unit_t* u, int first, int last) {
+	// Extended mod voices (extensions.json voice.*): custom type id -> wav data paths, slot order as oeext::to_ui_voices.
+	enum { ext_voice_ready, ext_voice_what, ext_voice_yes, ext_voice_pissed, ext_voice_attack, ext_voice_death };
+	std::unordered_map<int, std::array<std::string, 6>> ext_voices;
+	std::unordered_map<std::string, std::unique_ptr<native_sound::sound>> ext_voice_sounds;
+	bool has_ext_voice(const unit_t* u, int slot) const {
+		if (!u || ext_voices.empty()) return false;
+		auto it = ext_voices.find((int)u->unit_type->id);
+		return it != ext_voices.end() && !it->second[(size_t)slot].empty();
+	}
+	// Plays the mod's line through a voice channel; false (and the caller falls back) if there is none or it fails to load.
+	bool play_ext_voice(const unit_t* u, int slot, xy position = xy()) {
+		if (!has_ext_voice(u, slot) || global_volume == 0) return false;
+		const std::string& path = ext_voices.find((int)u->unit_type->id)->second[(size_t)slot];
+		auto it = ext_voice_sounds.find(path);
+		if (it == ext_voice_sounds.end()) {
+			std::unique_ptr<native_sound::sound> s;
+			try {
+				a_vector<uint8_t> data;
+				load_data_file(data, a_string(path.c_str(), path.size()));
+				s = native_sound::load_wav(data.data(), data.size());
+			} catch (const std::exception& e) {
+				ui::log("mod voice '%s' failed to load (%s)\n", path.c_str(), e.what());
+			}
+			it = ext_voice_sounds.emplace(path, std::move(s)).first;
+		}
+		if (!it->second) return false;
+		int volume = 99;
+		if (position != xy()) {
+			int distance = std::max(0, std::max(screen_pos.x - position.x, position.x - (screen_pos.x + (int)screen_width)))
+				+ std::max(0, std::max(screen_pos.y - position.y, position.y - (screen_pos.y + (int)screen_height)));
+			volume = 99 - 99 * distance / 512;
+			if (volume <= 10) return true;
+		}
+		const unit_type_t* ut = u->unit_type;
+		for (auto& c : sound_channels) {
+			if (c.playing && c.unit_type == ut && (c.flags & 2)) {
+				if (native_sound::is_playing(&c - sound_channels.data())) return true;
+				c.playing = false;
+			}
+		}
+		int cat = position == xy() ? voice_volume : sfx_volume;
+		auto* c = get_sound_channel(30);
+		if (!c) return true;
+		native_sound::play(c - sound_channels.data(), &*it->second, (128 - 4) * (volume * global_volume / 100) / 100 * cat / 100, 0);
+		c->playing = true;
+		c->sound_type = nullptr;
+		c->flags = 2;
+		c->priority = 30;
+		c->unit_type = ut;
+		c->volume = volume;
+		c->cat = cat;
+		return true;
+	}
+
+	void play_unit_response(const unit_t* u, int first, int last, int ext_slot = -1) {
 		if (!u) return;
 		// v0.83.002: this guard is why critters stayed silent. v0.83.001 taught
 		// the SELECTION site to accept a neutral unit (first_neutral_selected_unit)
@@ -986,6 +1041,10 @@ struct ui_functions: ui_util_functions {
 		bool neutral = u->owner == 11 || unit_is_critter(u->unit_type);
 		if (!own && !neutral) return;
 		if (st.trigger_speech_muted & (1u << u->owner)) return; // trigger Mute Unit Speech
+		if (ext_slot >= 0 && has_ext_voice(u, ext_slot)) {
+			if (voice_freq < 100 && ui_rand(100) >= voice_freq) { portrait_talk(u); return; }
+			if (play_ext_voice(u, ext_slot)) { portrait_talk(u); return; }
+		}
 		if (first <= 0 || last < first) return;
 		// Voice-response frequency: throttle routine acknowledgements without
 		// touching the portrait talk state (so the head still animates on select).
@@ -1009,15 +1068,23 @@ struct ui_functions: ui_util_functions {
 		last_what_time = now;
 		int first_pissed = u->unit_type->first_pissed_sound;
 		int last_pissed = u->unit_type->last_pissed_sound;
+		if (what_repeat_count >= 3 && u->owner == game_local_player && has_ext_voice(u, ext_voice_pissed) && play_ext_voice(u, ext_voice_pissed)) {
+			portrait_talk(u);
+			return;
+		}
 		if (what_repeat_count >= 3 && first_pissed > 0 && last_pissed >= first_pissed && u->owner == game_local_player) {
 			int n = last_pissed - first_pissed + 1;
 			play_sound(first_pissed + (pissed_cycle++ % n), xy(), u, false);
 			portrait_talk(u);
 			return;
 		}
-		play_unit_response(u, u->unit_type->first_what_sound, u->unit_type->last_what_sound);
+		play_unit_response(u, u->unit_type->first_what_sound, u->unit_type->last_what_sound, ext_voice_what);
 	}
-	void play_unit_yes(const unit_t* u) { if (u) play_unit_response(u, u->unit_type->first_yes_sound, u->unit_type->last_yes_sound); }
+	void play_unit_yes(const unit_t* u, bool attack = false) {
+		if (!u) return;
+		int slot = attack && has_ext_voice(u, ext_voice_attack) ? (int)ext_voice_attack : (int)ext_voice_yes;
+		play_unit_response(u, u->unit_type->first_yes_sound, u->unit_type->last_yes_sound, slot);
+	}
 
 	// --- Ready sounds ("Battlecruiser operational") ----------------------
 	// No engine hook fires when training completes, so poll own units and
@@ -1033,7 +1100,8 @@ struct ui_functions: ui_util_functions {
 				auto it = ready_pending.find(id);
 				if (it != ready_pending.end()) {
 					ready_pending.erase(it);
-					if (u->unit_type->ready_sound > 0 && !ut_building(u)) play_sound(u->unit_type->ready_sound, xy(), u, false);
+					if (play_ext_voice(u, ext_voice_ready)) {}
+					else if (u->unit_type->ready_sound > 0 && !ut_building(u)) play_sound(u->unit_type->ready_sound, xy(), u, false);
 				}
 			}
 		}
@@ -1050,6 +1118,56 @@ struct ui_functions: ui_util_functions {
 	a_vector<a_string> music_playlist;
 	size_t music_next_index = 0;
 	bool music_initialized = false;
+	// Campaign schema 2 presentation: a mission's own track replaces the race playlist ("bundle:music/<f>.wav" or a data-chain path).
+	a_string oec_bundle_dir;              // the installed .oecampaign dir that "bundle:" refs resolve against
+	a_string music_override;
+	bool music_override_loop = true;
+	bool music_once = false;              // a non-looping override: silence after it ends
+	bool cine_skippable = true;
+	a_vector<a_string> oes_cine_queue;    // OEScript cinematic.play, drained by the main loop (never blocks the sim tick)
+
+	static bool bundle_rel_ok(const a_string& rel) {
+		if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+		if (rel.find("..") != a_string::npos || rel.find(':') != a_string::npos || rel.find('\\') != a_string::npos) return false;
+		return true;
+	}
+	bool read_bundle_ref(const a_string& ref, size_t max_bytes, a_vector<uint8_t>& out) const {
+		if (ref.compare(0, 7, "bundle:") != 0 || oec_bundle_dir.empty()) return false;
+		a_string rel = ref.substr(7);
+		if (!bundle_rel_ok(rel)) return false;
+		FILE* f = fopen((oec_bundle_dir + "/" + rel).c_str(), "rb");
+		if (!f) return false;
+		fseek(f, 0, SEEK_END);
+		long n = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		bool ok = n > 0 && (size_t)n <= max_bytes;
+		if (ok) { out.resize((size_t)n); ok = fread(out.data(), 1, (size_t)n, f) == (size_t)n; }
+		fclose(f);
+		return ok;
+	}
+	void load_music_bytes(a_vector<uint8_t>& data, const a_string& name) {
+		if (name.compare(0, 7, "bundle:") == 0) {
+			if (!read_bundle_ref(name, 16u << 20, data)) { data.clear(); ui::log("music: bundle track %s unreadable\n", name.c_str()); }
+			return;
+		}
+		load_data_file(data, name);
+	}
+	// Local presentation only; at runtime (OEScript music.play) it takes effect at once.
+	void set_music_override(const a_string& track, bool loop, bool live) {
+		if (track.empty()) return;
+		if (track.compare(0, 7, "bundle:") == 0 ? !bundle_rel_ok(track.substr(7)) : !(data_file_exists && data_file_exists(track))) {
+			ui::log("music: override %s not found, keeping the race playlist\n", track.c_str());
+			return;
+		}
+		music_override = track;
+		music_override_loop = loop;
+		if (!live) return;
+		music_playlist.assign(1, track);
+		music_next_index = 0;
+		music_once = !loop;
+		music_initialized = true;
+		native_sound::stop_music();
+	}
 
 	// --- Music preload (fixes the track-switch stutter) ------------------
 	// poll_music used to load_data_file the NEXT track synchronously the moment
@@ -1085,7 +1203,7 @@ struct ui_functions: ui_util_functions {
 				music_pf_want.clear();
 			}
 			a_vector<uint8_t> data;
-			try { load_data_file(data, want); }
+			try { load_music_bytes(data, want); }
 			catch (...) { data.clear(); }
 			{
 				std::lock_guard<std::mutex> lk(music_pf_mtx);
@@ -1119,6 +1237,12 @@ struct ui_functions: ui_util_functions {
 	void init_music() {
 		music_initialized = true;
 		if (!data_file_exists) return;
+		if (!music_override.empty()) {
+			music_playlist.assign(1, music_override);
+			music_once = !music_override_loop;
+			ui::log("music: mission track %s%s\n", music_override.c_str(), music_once ? " (once)" : "");
+			return;
+		}
 		const char* race_names[3] = {"zerg", "terran", "protoss"};
 		const char* race_name = nullptr;
 		if (game_local_player >= 0 && game_local_player < 12) {
@@ -1164,7 +1288,7 @@ struct ui_functions: ui_util_functions {
 		}
 		if (!used_preload) {
 			try {
-				load_data_file(data, fname);
+				load_music_bytes(data, fname);
 			} catch (const std::exception& e) {
 				ui::log("music: load error for %s: %s\n", fname.c_str(), e.what());
 				data.clear(); // unsupported compression etc. -> drop the track below
@@ -1181,6 +1305,9 @@ struct ui_functions: ui_util_functions {
 			music_playlist.erase(music_playlist.begin() + index);
 			if (music_playlist.empty()) music_next_index = 0;
 			else music_next_index = index % music_playlist.size();
+		} else if (music_once) {
+			music_playlist.clear();
+			music_next_index = 0;
 		} else if (!music_playlist.empty()) {
 			// Stage the NEXT track in the background so its switch is seamless too.
 			request_music_preload(music_playlist[music_next_index]);
@@ -2041,6 +2168,45 @@ struct ui_functions: ui_util_functions {
 		screen_pos = xy(pos.x - (int)screen_width / 2, pos.y - (int)playfield_view_height() / 2);
 	}
 
+	virtual void on_oes_present(int kind, const a_string& text, int x, int y) override {
+		if (!game_input) return; // presentation is local only: inert in replays / headless / observers
+		if (kind == 0) { if (oes_cine_queue.size() < 8) oes_cine_queue.push_back(text); return; }
+		if (kind == 1) { set_music_override(text, x != 0, true); return; }
+		if (kind == 2) {
+			screen_pos = xy(x - (int)screen_width / 2, y - (int)playfield_view_height() / 2);
+			return;
+		}
+		if (kind == 3 && game_local_player >= 0 && game_local_player < 12) {
+			for (unit_t* u : ptr(st.player_units[game_local_player])) {
+				if (!u->sprite || (int)u->unit_type->id != x) continue;
+				screen_pos = xy(u->sprite->position.x - (int)screen_width / 2, u->sprite->position.y - (int)playfield_view_height() / 2);
+				return;
+			}
+		}
+	}
+
+	// Plays one campaign cinematic ref: "bundle:video/<f>.webm" (OS player) or "smk/<name>" (CASC webm, then SMK). false = nothing shown.
+	bool play_oec_cinematic(a_string ref, bool skippable) {
+		if (!rgba_surface || !wnd || ref.empty()) return false;
+		cine_skippable = skippable;
+		bool ok = false;
+		if (ref.compare(0, 7, "bundle:") == 0) {
+			a_vector<uint8_t> bytes;
+			if (hd_cine_play_java && read_bundle_ref(ref, 64u << 20, bytes)) {
+				int saved = music_volume;
+				set_music_volume(0);
+				ok = hd_cine_play_java(std::vector<uint8_t>(bytes.begin(), bytes.end()), skippable);
+				set_music_volume(saved);
+			}
+		} else {
+			if (ref.size() < 4 || ref.compare(ref.size() - 4, 4, ".smk") != 0) ref += ".smk";
+			ok = play_cinematic(ref);
+		}
+		cine_skippable = true;
+		ui::log("oecampaign: cinematic %s -> %s\n", ref.c_str(), ok ? "played" : "skipped");
+		return ok;
+	}
+
 	// --- v0.26 Cinematics (smk\*.smk from the CD archives) ----------------
 	// Full-screen modal playback with audio: the SMK's audio track is
 	// unpacked into one WAV up front (pass 1) and played on the mission
@@ -2053,6 +2219,21 @@ struct ui_functions: ui_util_functions {
 	// Video only for now (music is silenced). Returns false (untouched) if there is
 	// no HW decoder, no CASC, or no matching webm -- the caller then tries SMK.
 	bool play_hd_cinematic(const a_string& path_in) {
+		// a mod's own smk/<name>.webm plays without CASC too (with CASC load_hd_bytes already prefers the overlay)
+		if (!hd_casc && load_mod_overlay_bytes && hd_cine_play_java) {
+			a_string base = path_in;
+			for (auto& c : base) { if (c == '\\') c = '/'; else c = (char)tolower((unsigned char)c); }
+			if (base.size() >= 4 && base.substr(base.size() - 4) == ".smk") base = base.substr(0, base.size() - 4);
+			std::vector<uint8_t> bytes;
+			if (load_mod_overlay_bytes(base + ".webm", bytes) && !bytes.empty()) {
+				int saved = music_volume;
+				set_music_volume(0);
+				bool ok = hd_cine_play_java(bytes, cine_skippable);
+				set_music_volume(saved);
+				ui::log("cine: mod overlay %s.webm -> %s\n", base.c_str(), ok ? "ok" : "fallback");
+				if (ok) return true;
+			}
+		}
 		if (!hd_cine_open || !hd_casc || !load_hd_bytes) {
 			ui::log("cine: guard open=%d casc=%d load=%d\n", (int)(bool)hd_cine_open, (int)hd_casc, (int)(bool)load_hd_bytes);
 			return false;
@@ -2082,7 +2263,7 @@ struct ui_functions: ui_util_functions {
 		if (hd_cine_play_java) {
 			int saved_music_volume = music_volume;
 			set_music_volume(0);
-			bool ok = hd_cine_play_java(bytes);
+			bool ok = hd_cine_play_java(bytes, cine_skippable);
 			set_music_volume(saved_music_volume);
 			ui::log("cine: java player %s -> %s\n", name.c_str(), ok ? "ok" : "fallback");
 			if (ok) return true;
@@ -2122,7 +2303,7 @@ struct ui_functions: ui_util_functions {
 				wnd.update_surface();
 				native_window::event_t e;
 				while (wnd.peek_message(e)) {
-					if (e.type == native_window::event_t::type_mouse_button_down || e.type == native_window::event_t::type_command_click) skipped = true;
+					if (cine_skippable && (e.type == native_window::event_t::type_mouse_button_down || e.type == native_window::event_t::type_command_click)) skipped = true;
 					if (e.type == native_window::event_t::type_quit) { skipped = true; window_closed = true; }
 				}
 			}
@@ -2235,7 +2416,7 @@ struct ui_functions: ui_util_functions {
 				wnd.update_surface();
 				native_window::event_t e;
 				while (wnd.peek_message(e)) {
-					if (e.type == native_window::event_t::type_mouse_button_down || e.type == native_window::event_t::type_command_click) skipped = true;
+					if (cine_skippable && (e.type == native_window::event_t::type_mouse_button_down || e.type == native_window::event_t::type_command_click)) skipped = true;
 					if (e.type == native_window::event_t::type_quit) { skipped = true; window_closed = true; }
 				}
 			}
@@ -3032,6 +3213,10 @@ struct ui_functions: ui_util_functions {
 	// android_main saves/restores it alongside apm in its rewind snapshots so a
 	// backward seek stays consistent.
 	std::array<int, 12> units_lost{};
+	// a mod's death line, heard like a world sound (the parent's iscript death sound still plays with it)
+	virtual void on_kill_unit(unit_t* u) override {
+		if (u && u->sprite && has_ext_voice(u, ext_voice_death)) play_ext_voice(u, ext_voice_death, u->sprite->position);
+	}
 	virtual void on_unit_destroy(unit_t* u) override {
 		if (u && u->owner >= 0 && u->owner < 12) ++units_lost[(size_t)u->owner];
 	}
@@ -3993,6 +4178,7 @@ struct ui_functions: ui_util_functions {
 	// unchanged (dxtcheck 1425/1425 byte-exact, CASC<->disk bytes identical -
 	// ASSET-GUIDE 1.1/4.2), so nothing about the decoded pixels changes.
 	std::function<bool(const a_string&, std::vector<uint8_t>&)> load_hd_bytes;
+	std::function<bool(const a_string&, std::vector<uint8_t>&)> load_mod_overlay_bytes; // loose mod dirs only, set with or without CASC
 	// Faze 4.6: cheap CASC name existence check (has_name; no byte read). Used to
 	// measure HD portrait coverage across the whole roster and to resolve portrait
 	// webm variants without loading each candidate's bytes.
@@ -4007,7 +4193,7 @@ struct ui_functions: ui_util_functions {
 	// Faze 4.7 Variant A: play a WebM full-screen through the OS video player,
 	// blocking until it finishes or is skipped. Returns true if it played. Set by
 	// the Android glue (null on host); play_hd_cinematic prefers it over hd_cine_*.
-	std::function<bool(const std::vector<uint8_t>&)> hd_cine_play_java;
+	std::function<bool(const std::vector<uint8_t>&, bool)> hd_cine_play_java;
 	bool hd_casc = false;
 	// CASC HD asset tier prefix: "HD2/" = half-res HD (scale 2, default), "" = full
 	// HD (scale 4). SD tier just leaves hd_casc false. All HD CASC lookups prepend
@@ -8836,11 +9022,9 @@ struct ui_functions: ui_util_functions {
 
 	// De-dup for the general invariant detectors: a persistent bad state (an off-map unit,
 	// a supply overflow) reports ONCE per (kind,id) per session instead of every frame.
-	std::unordered_set<uint64_t> diag_seen;
-	uint32_t diag_prev_frame = 0xffffffffu; // detect a new-game frame reset to clear diag_seen
-	bool diag_once(uint32_t kind, uint32_t id) { return diag_seen.insert(((uint64_t)kind << 32) | id).second; }
+	bwgame::diag_detect::detector diag_det;
+	bool diag_once(uint32_t kind, uint32_t id) { return diag_det.once(kind, id); }
 	// perf_hitch state: frame-to-frame wall-clock EMA + last-hitch throttle.
-	int64_t diag_last_tick_us = 0, diag_avg_us = 0; int diag_ticks = 0; uint32_t diag_last_hitch_f = 0;
 	// mem_pressure state: last RSS sample (KB) for the coarse-cadence delta/high-water check.
 	int64_t diag_last_rss_kb = 0; int64_t diag_peak_rss_kb = 0;
 	// Read this process's resident set size (KB) from /proc/self/statm. Cheap; main-thread.
@@ -8856,19 +9040,9 @@ struct ui_functions: ui_util_functions {
 	// trig_stall (Cat 1a): per (player,trigger) frame the trigger first became "one condition
 	// away" (all conditions pass but one). A campaign soft-lock is a trigger stuck one-away
 	// forever. Keyed by (rt.t ^ player); cleared on new-game + pruned each poll.
-	std::unordered_map<uint64_t, uint32_t> diag_trig_since;
 	// Movement-anomaly detectors (Cat 2): harness-owned per-unit state, keyed by unit id
 	// raw_value (carries a 5-bit generation, so a recycled pool slot does not alias). All
 	// read-only. Pruned on new-game reset + a periodic dead-entry GC so it can't grow forever.
-	struct diag_mv_t {
-		xy prev{};               // last-frame committed position
-		uint32_t epoch = 0;      // st.current_frame+1 of last touch (0 == never seen -> no prev)
-		uint16_t stuck = 0;      // consecutive ordered-but-not-moving frames
-		int16_t last_cx = -32768, last_cy = 0; // last DISTINCT tile pushed to the ring
-		int16_t ring_x[6] = {0}, ring_y[6] = {0}; uint8_t rhead = 0, rcnt = 0; // distinct-cell trail
-		uint8_t to1 = 255, to2 = 255, flips = 0; // order_thrash: last two distinct orders + flip count
-	};
-	std::unordered_map<uint32_t, diag_mv_t> diag_mv;
 	// order_thrash (B7): many orders legitimately alternate fast and are NOT indecision --
 	// combat (attack family flips AttackUnit<->MoveToAttack every engagement), harvest (workers
 	// cycle MoveToMinerals/Mining/Return), the medic heal cycle (HealMove<->MedicHeal<->
@@ -8876,22 +9050,6 @@ struct ui_functions: ui_util_functions {
 	// idle-revert states (Guard/PlayerGuard/Nothing a unit drops into between commands -- the
 	// same set diag_bot_idle_tick treats as idle). Excluding these keeps the detector quiet on
 	// a normal melee; what survives is genuine A<->B command indecision.
-	static bool diag_order_thrash_ok(int oid) {
-		switch (oid) {
-		case (int)Orders::AttackUnit: case (int)Orders::MoveToAttack: case (int)Orders::AttackMove:
-		case (int)Orders::AttackDefault: case (int)Orders::AttackFixedRange: case (int)Orders::AttackTile:
-		case (int)Orders::Follow: case (int)Orders::Patrol:
-		case (int)Orders::MoveToMinerals: case (int)Orders::WaitForMinerals: case (int)Orders::MiningMinerals:
-		case (int)Orders::ReturnMinerals: case (int)Orders::MoveToGas: case (int)Orders::WaitForGas:
-		case (int)Orders::HarvestGas: case (int)Orders::ReturnGas: case (int)Orders::Harvest1:
-		case (int)Orders::Harvest2: case (int)Orders::ResetHarvestCollision: case (int)Orders::ResetCollision:
-		case (int)Orders::HealMove: case (int)Orders::MedicHeal: case (int)Orders::MedicHealToIdle:
-		case (int)Orders::InterceptorAttack: case (int)Orders::InterceptorReturn:
-		case (int)Orders::Guard: case (int)Orders::PlayerGuard: case (int)Orders::Nothing:
-			return false; // excluded (legit fast alternation / idle-revert)
-		default: return true;
-		}
-	}
 
 	// Called once per rendered frame (after prof_frame_done). Read-only.
 	void diag_frame_tick() {
@@ -8986,34 +9144,18 @@ struct ui_functions: ui_util_functions {
 					",\"pages\":" + std::to_string(pages) + ",\"page_ok\":" + std::to_string((int)page_ok) +
 					",\"subset\":" + std::to_string((int)subset) + ",\"cap_ok\":" + std::to_string((int)cap_ok));
 		}
-		// ---- general read-only invariant sweep (DIAG-DETECTORS PART A/B) --------------
-		// Catalog detectors that observe committed st and never mutate it. De-duped per
-		// (kind,id) so a persistent fault reports once, not every frame. Runs only under
-		// --diag (whole function is gated at the top), so normal play pays nothing.
-		// Clear the de-dup set when current_frame goes backwards (a new game/match in the
-		// same process) so a game-2 fault isn't silently swallowed by a game-1 key.
-		if ((uint32_t)st.current_frame < diag_prev_frame) { diag_seen.clear(); diag_mv.clear(); diag_last_rss_kb = 0; diag_trig_since.clear(); }
-		diag_prev_frame = (uint32_t)st.current_frame;
+		// ---- shared detectors (ui/diag_detect.h) + the UI-only memory sampler ----------
 		using DSev = bwgame::diag::Sev;
 		long cf = (long)st.current_frame;
-		// perf_hitch (B2): a single-frame wall-clock spike the 256-frame-averaged prof line
-		// hides (decode stalls, GC-like pauses). Conservative -- >3x the running average AND
-		// >50 ms (a sub-20fps frame), after a 120-frame warmup, throttled to once/60 frames --
-		// so ordinary mobile jitter/vsync doesn't flood it.
+		if (!diag_det.sink) {
+			diag_det.sink = [](long f, const char* cat, bwgame::diag_detect::Sev sev, const char* code, const std::string& msg, const std::string& data) {
+				bwgame::diag::emit(f, cat, (bwgame::diag::Sev)(int)sev, code, msg, data);
+			};
+			diag_det.players = [this]() { std::vector<int> v; for (int i : active_players()) v.push_back(i); return v; };
+		}
+		if ((uint32_t)st.current_frame < diag_det.prev_frame) diag_last_rss_kb = 0;
+		diag_det.tick(st, *this);
 		{
-			int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-				prof_clock::now().time_since_epoch()).count();
-			if (diag_last_tick_us) {
-				int64_t dt = now_us - diag_last_tick_us;
-				diag_avg_us = diag_avg_us ? (diag_avg_us * 15 + dt) / 16 : dt;
-				if (diag_ticks > 120 && dt > diag_avg_us * 3 && dt > 50000
-				    && (uint32_t)st.current_frame - diag_last_hitch_f > 60) {
-					diag_last_hitch_f = (uint32_t)st.current_frame;
-					bwgame::diag::emit(cf, "perf", DSev::warn, "PERF_HITCH", "single-frame time spike",
-						"\"frame_us\":" + std::to_string(dt) + ",\"avg_us\":" + std::to_string(diag_avg_us));
-				}
-			}
-			diag_last_tick_us = now_us; ++diag_ticks;
 				// mem_pressure (B5): sample RSS every 256 frames. A big JUMP is an allocation
 				// spike, a big DROP is a native-allocator (scudo/jemalloc) page purge -- the
 				// leading suspect for the ~1s PERF_HITCH. Coarse cadence + delta hysteresis.
@@ -9033,223 +9175,6 @@ struct ui_functions: ui_util_functions {
 						diag_last_rss_kb = rss;
 					}
 				}
-		}
-		for (int p = 0; p < 12; ++p) {
-			// econ_invariant (B3): negative resources / supply above the legal cap. A small
-			// tolerance over 200 absorbs the transient Zerg morph-completion overshoot.
-			if (st.current_minerals[p] < 0 && diag_once(1, (uint32_t)p))
-				bwgame::diag::emit(cf, "econ", DSev::error, "ECON_MINERALS_NEG",
-					"player minerals went negative", "\"player\":" + std::to_string(p) + ",\"minerals\":" + std::to_string(st.current_minerals[p]));
-			if (st.current_gas[p] < 0 && diag_once(2, (uint32_t)p))
-				bwgame::diag::emit(cf, "econ", DSev::error, "ECON_GAS_NEG",
-					"player gas went negative", "\"player\":" + std::to_string(p) + ",\"gas\":" + std::to_string(st.current_gas[p]));
-			for (int rc = 0; rc < 3; ++rc)
-				if (st.supply_used[p][rc].integer_part() > 216 && diag_once(3, (uint32_t)(p * 4 + rc)))
-					bwgame::diag::emit(cf, "econ", DSev::error, "ECON_SUPPLY_OVERFLOW",
-						"supply_used above the legal cap", "\"player\":" + std::to_string(p) + ",\"race\":" + std::to_string(rc) +
-						",\"used\":" + std::to_string(st.supply_used[p][rc].integer_part()) +
-						",\"avail\":" + std::to_string(st.supply_available[p][rc].integer_part()));
-			// unit sweep: off-map position + hp/energy over the unit's own maximum.
-			for (unit_t* u : ptr(st.player_units[p])) {
-				uint32_t id = (uint32_t)get_unit_id(u).raw_value;
-				if (!is_in_map_bounds(u->position) && diag_once(4, id))
-					bwgame::diag::emit(cf, "unit", DSev::error, "UNIT_OFFMAP",
-						"unit position is outside the map", "\"unit\":" + std::to_string(id) +
-						",\"pos\":[" + std::to_string(u->position.x) + "," + std::to_string(u->position.y) + "]");
-				if (unit_max_hp(u).integer_part() > 0
-				    && u->hp.integer_part() > unit_max_hp(u).integer_part() + 1 && diag_once(5, id))
-					bwgame::diag::emit(cf, "unit", DSev::error, "UNIT_HP_OVER_MAX",
-						"unit hp exceeds its type maximum", "\"unit\":" + std::to_string(id) +
-						",\"hp\":" + std::to_string(u->hp.integer_part()) + ",\"max\":" + std::to_string(unit_max_hp(u).integer_part()));
-				if (u->energy.integer_part() > unit_max_energy(u).integer_part() + 1 && diag_once(6, id))
-					bwgame::diag::emit(cf, "unit", DSev::warn, "UNIT_ENERGY_OVER_MAX",
-						"unit energy exceeds its maximum", "\"unit\":" + std::to_string(id) +
-						",\"energy\":" + std::to_string(u->energy.integer_part()) + ",\"max\":" + std::to_string(unit_max_energy(u).integer_part()));
-				// ---- movement-anomaly detectors (Cat 2): teleport / stuck / oscillate ------
-				// Compare the committed position against the harness-owned previous frame.
-				// Read-only; each fault de-duped per unit. Detectors gate on top_speed>0 so
-				// immobile buildings never fire (their entries still exist but GC reclaims them).
-				{
-					diag_mv_t& mv = diag_mv[id];
-					bool had_prev = mv.epoch != 0;
-					xy pos = u->position;
-					int oid = u->order_type ? (int)u->order_type->id : -1;
-					int top = u->flingy_top_speed.integer_part();
-					// one-frame relocations that are legitimate, not a teleport bug.
-					bool warp_ok = u_loaded(u)
-						|| oid == (int)Orders::CastRecall || oid == (int)Orders::Teleport
-						|| oid == (int)Orders::WarpIn || oid == (int)Orders::ArchonWarp
-						|| oid == (int)Orders::DarkArchonMeld || oid == (int)Orders::EnterNydusCanal
-						|| oid == (int)Orders::EnterTransport || oid == (int)Orders::Unload
-						|| oid == (int)Orders::MoveUnload || oid == (int)Orders::Pickup4
-						|| oid == (int)Orders::PickupTransport || oid == (int)Orders::PickupBunker
-						|| oid == (int)Orders::Burrowing || oid == (int)Orders::Unburrowing
-						|| oid == (int)Orders::BuildingLiftoff || oid == (int)Orders::LiftingOff
-						|| oid == (int)Orders::BuildingLand || oid == (int)Orders::DroneLand
-						|| oid == (int)Orders::DroneLiftOff;
-					// 2a teleport: single-frame jump beyond 4x top speed AND beyond a 128px (4-tile)
-					// absolute floor. The floor kills the benign micro-snaps a normal melee makes
-					// -- larva wiggle, worker mineral/harvest collision resets (orders Larva /
-					// MoveToMinerals / MiningMinerals / ResetHarvestCollision, all measured <=92px on
-					// a 5-min bot-vs-AI run) -- while any real teleport (Recall, blink, a placement
-					// bug) moves hundreds of pixels and still trips.
-					if (had_prev && top > 0 && !warp_ok) {
-						int dist = xy_length(pos - mv.prev);
-						if (dist > top * 4 && dist > 128 && diag_once(7, id))
-							bwgame::diag::emit(cf, "unit", DSev::warn, "UNIT_TELEPORT",
-								"single-frame displacement exceeds 4x top speed",
-								"\"unit\":" + std::to_string(id) + ",\"dist\":" + std::to_string(dist) +
-								",\"top\":" + std::to_string(top) + ",\"order\":" + std::to_string(oid) +
-								",\"from\":[" + std::to_string(mv.prev.x) + "," + std::to_string(mv.prev.y) +
-								"],\"to\":[" + std::to_string(pos.x) + "," + std::to_string(pos.y) + "]");
-					}
-					// 2c stuck: an explicit Move/AttackMove order (Follow excluded -- a follower
-					// legitimately parks next to a stationary leader) with a distinct target, yet
-					// zero displacement for STUCK_FRAMES. Any 1px collision-jostle resets the
-					// counter, so brief chokepoint congestion (which micro-jitters) never reaches
-					// the threshold -- only a truly frozen unit does. 120 frames ~= 5 s at fastest.
-					// Split by path: no route == UNIT_UNREACHABLE (info, expected on a walled goal);
-					// a real path yet no progress == UNIT_STUCK (warn, the engine-fault signal).
-					bool stuck_order = oid == (int)Orders::Move || oid == (int)Orders::AttackMove
-						|| oid == (int)Orders::MoveToAttack;
-					if (had_prev && top > 0 && stuck_order && u->move_target.pos != pos && pos == mv.prev) {
-						if (++mv.stuck == 120) {
-							bool no_path = u->path == nullptr;
-							std::string d = "\"unit\":" + std::to_string(id) + ",\"pos\":[" + std::to_string(pos.x) + "," +
-								std::to_string(pos.y) + "],\"target\":[" + std::to_string(u->move_target.pos.x) + "," +
-								std::to_string(u->move_target.pos.y) + "],\"order\":" + std::to_string(oid);
-							if (no_path && diag_once(10, id))
-								bwgame::diag::emit(cf, "unit", DSev::info, "UNIT_UNREACHABLE",
-									"unit ordered to move but has no path to the target", d);
-							else if (!no_path && diag_once(8, id))
-								bwgame::diag::emit(cf, "unit", DSev::warn, "UNIT_STUCK",
-									"unit has a path yet has not advanced for 120 frames", d);
-						}
-					} else mv.stuck = 0;
-					// 2d oscillate: under a persistent move/attack/follow order, the unit re-enters
-					// a tile it already visited >=2 times within the last 6 DISTINCT-cell
-					// transitions (net-zero pathing thrash). Distinct-cell trail avoids counting a
-					// slow crossing. Follow is kept here (orbit thrash is a real anomaly) but the
-					// >=3-visit threshold makes normal leader-following a non-issue.
-					bool moving_order = stuck_order || oid == (int)Orders::Follow;
-					if (moving_order) {
-						int16_t cx = (int16_t)(pos.x / 32), cy = (int16_t)(pos.y / 32);
-						if (cx != mv.last_cx || cy != mv.last_cy) {
-							int revisits = 0;
-							for (int i = 0; i < mv.rcnt; ++i)
-								if (mv.ring_x[i] == cx && mv.ring_y[i] == cy) ++revisits;
-							mv.ring_x[mv.rhead] = cx; mv.ring_y[mv.rhead] = cy;
-							mv.rhead = (uint8_t)((mv.rhead + 1) % 6); if (mv.rcnt < 6) ++mv.rcnt;
-							mv.last_cx = cx; mv.last_cy = cy;
-							if (revisits >= 2 && diag_once(9, id))
-								bwgame::diag::emit(cf, "unit", DSev::warn, "UNIT_OSCILLATE",
-									"unit thrashing between tiles under a move order",
-									"\"unit\":" + std::to_string(id) + ",\"cell\":[" + std::to_string(cx) + "," +
-									std::to_string(cy) + "],\"revisits\":" + std::to_string(revisits + 1) +
-									",\"order\":" + std::to_string(oid));
-						}
-					} else { mv.rcnt = 0; mv.rhead = 0; mv.last_cx = -32768; }
-					// order_thrash (B7): the unit's order strictly alternates A<->B for many frames
-					// = AI/bot indecision (re-issuing conflicting commands). Only counts when BOTH
-					// alternating orders are non-combat/non-harvest (those flip legitimately).
-					if (oid != mv.to1) {
-						if (oid == mv.to2 && mv.to1 != 255) { if (mv.flips < 255) ++mv.flips; }
-						else mv.flips = 0;             // a third order breaks the A<->B cycle
-						mv.to2 = mv.to1; mv.to1 = (uint8_t)oid;
-						if (mv.flips >= 12 && diag_order_thrash_ok(mv.to1) && diag_order_thrash_ok(mv.to2)
-						    && diag_once(17, id))
-							bwgame::diag::emit(cf, "unit", DSev::warn, "ORDER_THRASH",
-								"unit order alternates between two commands (AI/bot indecision)",
-								"\"unit\":" + std::to_string(id) + ",\"order_a\":" + std::to_string(mv.to1) +
-								",\"order_b\":" + std::to_string(mv.to2) + ",\"flips\":" + std::to_string(mv.flips));
-					}
-					mv.prev = pos; mv.epoch = (uint32_t)st.current_frame + 1;
-				}
-			}
-		}
-		// aiscript_stall (Cat 1b): an AI thread parked on the SAME wait_build/wait_train gate
-		// for too long -- the "town making no progress" fault. Rides the engine's OWN
-		// block_since tracking (bwgame.h ai_thread_t: block_pc + block_since, added for the
-		// campaign terran08 Control-Tower-stuck case) instead of re-deriving. In melee the AI's
-		// production manager satisfies its waits within a few seconds, so a >900-frame (30 s)
-		// block is a genuine stall. De-duped per (owner, block_pc) so one stuck gate reports once.
-		for (int owner = 0; owner < 8; ++owner) {
-			auto& ai = st.ai_players[owner];
-			if (!ai.active) continue;
-			for (size_t ti = 0; ti < ai.threads.size(); ++ti) {
-				auto& th = ai.threads[ti];
-				// The engine's live "currently blocked" sentinel is block_pc != 0 -- on gate
-				// clear it sets block_pc = 0 but NEVER resets block_since, so guarding on
-				// block_since would keep firing 900f after any already-cleared wait. Guard on
-				// block_pc; block_since is only meaningful while block_pc != 0.
-				if (!th.active || th.block_pc == 0) continue;
-				int frames_stuck = (int)st.current_frame - th.block_since;
-				if (frames_stuck > 900 && diag_once(11, (uint32_t)(owner * 8 + ti) ^ (th.block_pc << 6)))
-					bwgame::diag::emit(cf, "ai", DSev::warn, "AISCRIPT_STALL",
-						"AI thread parked on the same wait gate for over 900 frames",
-						"\"player\":" + std::to_string(owner) + ",\"thread\":" + std::to_string(ti) +
-						",\"block_pc\":" + std::to_string(th.block_pc) + ",\"frames_stuck\":" + std::to_string(frames_stuck) +
-						",\"town\":[" + std::to_string(th.town.x) + "," + std::to_string(th.town.y) + "]");
-			}
-		}
-		// trig_stall (Cat 1a): a trigger stuck "one condition away" (all conditions pass but
-			// exactly one) for a long time -- the campaign soft-lock. test_trigger_condition is
-			// const (read-only) so re-evaluating it here cannot affect the sim (determinism-safe).
-			// 30-frame cadence = the engine's own trigger poll. Keyed by (rt.t ^ player), pruned
-			// each poll (only triggers still one-away survive) + on new-game. Emits the blocking
-			// condition (type/group/unit/count/loc) so a stuck mission is diagnosable over adb.
-			if (((uint32_t)st.current_frame % 30) == 0) {
-				std::unordered_map<uint64_t, uint32_t> seen;
-				for (int i : active_players()) {
-					for (auto& rt : st.running_triggers[i]) {
-						if ((rt.flags & 8) || (rt.flags & 1) || !rt.t) continue; // disabled / waiting mid-exec
-						// Skip end-condition triggers: a Victory(1)/Defeat(2) trigger is legitimately
-						// "one condition away" for the WHOLE game (waiting for the win/lose state), so
-						// it is NOT a soft-lock. A real soft-lock is a PROGRESSION trigger (transmission,
-						// create-unit, set-next-scenario, ...) stuck one-away. This is what keeps melee
-						// (whose triggers are just victory conditions) from false-firing every game.
-						bool end_cond = false;
-						for (size_t ai = 0; ai < rt.t->actions.size(); ++ai) {
-							int at = rt.t->actions[ai].type;
-							if (at == 0) break;                 // end sentinel
-							if (at == 1 || at == 2) { end_cond = true; break; }
-						}
-						if (end_cond) continue;
-						int fails = 0, total = 0, blk = -1, blk_type = 0, blk_group = 0, blk_unit = 0, blk_count = 0, blk_loc = 0;
-						for (size_t ci = 0; ci < rt.t->conditions.size(); ++ci) {
-							const auto& c = rt.t->conditions[ci];
-							if (c.type == 0) break;          // end sentinel
-							if (c.flags & 2) continue;       // disabled in the editor
-							++total;
-							if (!test_trigger_condition(c, i)) {
-								++fails;
-								if (blk < 0) { blk = (int)ci; blk_type = c.type; blk_group = c.group;
-									blk_unit = c.unit_id; blk_count = c.count_n; blk_loc = c.location; }
-							}
-						}
-						if (total == 0 || fails != 1) continue;   // only the "one condition away" case
-						uint64_t key = (uint64_t)(uintptr_t)rt.t ^ ((uint64_t)i * 0x9E3779B97F4A7C15ull);
-						auto it = diag_trig_since.find(key);
-						uint32_t since = (it == diag_trig_since.end()) ? (uint32_t)st.current_frame : it->second;
-						seen[key] = since;
-						int frames_stuck = (int)st.current_frame - (int)since;
-						if (frames_stuck > 1800 && diag_once(16, (uint32_t)(key ^ (key >> 32))))
-							bwgame::diag::emit(cf, "trigger", DSev::warn, "TRIG_STALL",
-								"trigger one condition away, blocked >1800 frames (soft-lock candidate)",
-								"\"player\":" + std::to_string(i) + ",\"blocking_cond\":" + std::to_string(blk) +
-								",\"cond_type\":" + std::to_string(blk_type) + ",\"frames_stuck\":" + std::to_string(frames_stuck) +
-								",\"group\":" + std::to_string(blk_group) + ",\"unit\":" + std::to_string(blk_unit) +
-								",\"count\":" + std::to_string(blk_count) + ",\"loc\":" + std::to_string(blk_loc));
-					}
-				}
-				diag_trig_since.swap(seen);   // prune triggers that fired or left the one-away state
-			}
-			// Prune dead-unit movement entries every 1024 frames so the map can't grow forever
-		// (living units refresh epoch every frame; anything >2 frames stale is gone).
-		if (((uint32_t)st.current_frame & 1023u) == 0 && !diag_mv.empty()) {
-			uint32_t now = (uint32_t)st.current_frame + 1;
-			for (auto it = diag_mv.begin(); it != diag_mv.end();)
-				it = (now - it->second.epoch > 2) ? diag_mv.erase(it) : std::next(it);
 		}
 	}
 
@@ -9512,6 +9437,29 @@ struct ui_functions: ui_util_functions {
 			for (auto uid : current_selection) diag_cast_units.push_back(uid);
 			diag_cast_order = order_id;
 			diag_cast_check_frame = (int)st.current_frame + 6;   // order is set on issue, held while flying
+			return;
+		}
+		if (name == "modvoice") {
+			// An Extended mod type with its own voices: spawn one, run the select / attack acknowledgments and report
+			// which mod lines loaded (MOD_VOICE_OK) or fell back to the parent's (MOD_VOICE_FALLBACK).
+			int type = -1;
+			for (auto& v : ext_voices) if (type < 0 || v.first < type) type = v.first;
+			unit_t* u = type >= 0 ? trigger_create_unit(get_unit_type((UnitTypes)type), start + xy(0, -64), game_local_player) : nullptr;
+			int loaded = 0, wanted = 0;
+			if (u) {
+				play_unit_what(u);
+				play_unit_yes(u, true);
+				for (int slot : {ext_voice_what, ext_voice_attack}) {
+					if (!has_ext_voice(u, slot)) continue;
+					++wanted;
+					auto it = ext_voice_sounds.find(ext_voices[type][(size_t)slot]);
+					if (it != ext_voice_sounds.end() && it->second) ++loaded;
+				}
+			}
+			bool ok = u && wanted > 0 && loaded == wanted;
+			bwgame::diag::emit((long)st.current_frame, "selftest", ok ? bwgame::diag::Sev::info : bwgame::diag::Sev::warn,
+				ok ? "MOD_VOICE_OK" : "MOD_VOICE_FALLBACK", "mod voices loaded " + std::to_string(loaded) + "/" + std::to_string(wanted),
+				"\"type\":" + std::to_string(type) + ",\"spawned\":" + std::to_string(u ? 1 : 0) + ",\"loaded\":" + std::to_string(loaded) + ",\"wanted\":" + std::to_string(wanted));
 			return;
 		}
 		if (name == "wideselect") {
@@ -17684,7 +17632,7 @@ struct ui_functions: ui_util_functions {
 			w.u8(order_queued() ? 1 : 0); // queue if queue-mode/S-Pen button
 		}
 		submit_game_action(w);
-		if (!is_building) play_unit_yes(primary); // "yes sir" acknowledgment
+		if (!is_building) play_unit_yes(primary, target && unit_target_is_enemy(primary, target)); // "yes sir" acknowledgment
 	}
 
 	// --- Command card -------------------------------------------------

@@ -42,7 +42,19 @@ public class OpenBWActivity extends SDLActivity {
     // it played. The OS handles VP9 decode + Vorbis audio + any device-specific
     // (Qualcomm UBWC / tiled) output internally, so this is robust across all SoCs
     // (Snapdragon, MediaTek, Exynos) -- unlike a native CPU-readback path.
-    public boolean playCinematic(final String path) {
+    private volatile Runnable cineBack; // Back during a playing cinematic: skips it (or is swallowed when not skippable)
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent ev) {
+        Runnable r = cineBack;
+        if (r != null && ev.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
+            if (ev.getAction() == android.view.KeyEvent.ACTION_UP) runOnUiThread(r);
+            return true;
+        }
+        return super.dispatchKeyEvent(ev);
+    }
+
+    public boolean playCinematic(final String path, final boolean skippable) {
         final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] result = { false };
         runOnUiThread(new Runnable() {
@@ -66,9 +78,11 @@ public class OpenBWActivity extends SDLActivity {
                             if (done) return; done = true;
                             try { vv.stopPlayback(); } catch (Exception e) {}
                             try { ViewGroup p = (ViewGroup) wrap.getParent(); if (p != null) p.removeView(wrap); } catch (Exception e) {}
+                            cineBack = null;
                             latch.countDown();
                         }
                     };
+                    cineBack = skippable ? finish : new Runnable() { @Override public void run() {} };
                     vv.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override public void onPrepared(MediaPlayer mp) { mp.setVolume(1f, 1f); mp.setLooping(false); vv.start(); }
                     });
@@ -79,7 +93,7 @@ public class OpenBWActivity extends SDLActivity {
                         @Override public boolean onError(MediaPlayer mp, int w, int e) { result[0] = false; finish.run(); return true; }
                     });
                     wrap.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { result[0] = true; finish.run(); } // tap = skip (played)
+                        @Override public void onClick(View v) { if (skippable) { result[0] = true; finish.run(); } } // tap = skip (played)
                     });
                     vv.setVideoPath(path);
                 } catch (Exception e) {
@@ -89,6 +103,7 @@ public class OpenBWActivity extends SDLActivity {
             }
         });
         try { latch.await(); } catch (InterruptedException e) {}
+        cineBack = null;
         return result[0];
     }
 
@@ -202,6 +217,7 @@ public class OpenBWActivity extends SDLActivity {
     public static final String EXTRA_COLORS = "colors";       // String: per active slot colour csv (0..7); index 0 = local (render-only)
     public static final String EXTRA_UMS_SLOTS = "umsSlots";  // String: UMS lobby per map slot 0-7, 'c' computer / 'x' closed
     public static final String EXTRA_UMS_RACES = "umsRaces";  // String: UMS lobby per map slot 0-7 race csv
+    public static final String EXTRA_UMS_COLORS = "umsColors"; // String: UMS lobby per map slot 0-7 colour csv, -1 = the map's
     public static final String EXTRA_UMS_LOCAL = "umsLocal";  // int: the human's map slot (.oecampaign mission), -1 = first
     public static final String EXTRA_NET_HOST = "netHost";    // boolean: host a LAN game
     public static final String EXTRA_NET_JOIN = "netJoin";    // String: host IP to join
@@ -216,6 +232,16 @@ public class OpenBWActivity extends SDLActivity {
     public static final String EXTRA_GAME_MODE = "gameMode"; // melee | ums | <trg name>
     public static final String EXTRA_CAMPAIGN = "campaign"; // campaign/<race>/<mission> in the MPQ chain
     public static final String EXTRA_OEC_MISSION = "oecMission"; // G11: "oec:<campaign>/<mission>" of a .oecampaign
+    // carry file in, what of it to apply, persist names allowed, carry file out, difficulty index
+    public static final String EXTRA_OEC_CARRY = "oecCarry";
+    public static final String EXTRA_OEC_CARRY_MASK = "oecCarryMask";
+    public static final String EXTRA_OEC_CARRY_VARS = "oecCarryVars";
+    public static final String EXTRA_OEC_CARRY_OUT = "oecCarryOut";
+    public static final String EXTRA_OEC_DIFFICULTY = "oecDifficulty";
+    public static final String EXTRA_OEC_BUNDLE = "oecBundle";       // installed .oecampaign dir ("bundle:" refs resolve against it)
+    public static final String EXTRA_OEC_INTROS = "oecIntros";       // "ref|skippable" lines, played in order before the mission
+    public static final String EXTRA_OEC_OUTROS = "oecOutros";       // same, after a victory
+    public static final String EXTRA_OEC_MUSIC = "oecMusic";         // "ref|loop"
     public static final String EXTRA_VS_AI = "vsAi"; // melee: opponents run the aiscript AI
     public static final String EXTRA_PLAYER_NAME = "playerName"; // UserID: shown as the player's "Name"
     public static final String EXTRA_NAME_PORTRAITS = "namePortraits"; // LAN: "id=name|id=name" (render-only)
@@ -301,6 +327,8 @@ public class OpenBWActivity extends SDLActivity {
             if (umsSlots != null && !umsSlots.isEmpty()) { args.add("--ums-slots"); args.add(umsSlots); }
             String umsRaces = getIntent().getStringExtra(EXTRA_UMS_RACES);
             if (umsRaces != null && !umsRaces.isEmpty()) { args.add("--ums-races"); args.add(umsRaces); }
+            String umsColors = getIntent().getStringExtra(EXTRA_UMS_COLORS);
+            if (umsColors != null && !umsColors.isEmpty()) { args.add("--ums-colors"); args.add(umsColors); }
             int umsLocal = getIntent().getIntExtra(EXTRA_UMS_LOCAL, -1);
             if (umsLocal >= 0 && umsLocal < 8) { args.add("--ums-local"); args.add(String.valueOf(umsLocal)); }
             args.add("--players");
@@ -362,7 +390,29 @@ public class OpenBWActivity extends SDLActivity {
         String campaignDir = getIntent().getStringExtra(EXTRA_CAMPAIGN);
         if (campaignDir != null && !campaignDir.isEmpty()) { args.add("--campaign"); args.add(campaignDir); }
         String oecMission = getIntent().getStringExtra(EXTRA_OEC_MISSION);
-        if (oecMission != null && !oecMission.isEmpty()) { args.add("--oec-mission"); args.add(oecMission); }
+        if (oecMission != null && !oecMission.isEmpty()) {
+            args.add("--oec-mission"); args.add(oecMission);
+            String cout = getIntent().getStringExtra(EXTRA_OEC_CARRY_OUT);
+            if (cout != null && !cout.isEmpty()) { args.add("--oec-carry-out"); args.add(cout); }
+            String cin = getIntent().getStringExtra(EXTRA_OEC_CARRY);
+            int cmask = getIntent().getIntExtra(EXTRA_OEC_CARRY_MASK, 0);
+            if (cin != null && !cin.isEmpty() && cmask > 0) {
+                args.add("--oec-carry"); args.add(cin);
+                args.add("--oec-carry-mask"); args.add(String.valueOf(cmask));
+                String cvars = getIntent().getStringExtra(EXTRA_OEC_CARRY_VARS);
+                if (cvars != null && !cvars.isEmpty()) { args.add("--oec-carry-vars"); args.add(cvars); }
+            }
+            int cdiff = getIntent().getIntExtra(EXTRA_OEC_DIFFICULTY, -1);
+            if (cdiff >= 0) { args.add("--oec-difficulty"); args.add(String.valueOf(cdiff)); }
+            String bdir = getIntent().getStringExtra(EXTRA_OEC_BUNDLE);
+            if (bdir != null && !bdir.isEmpty()) { args.add("--oec-bundle"); args.add(bdir); }
+            addOecPresentation(args, getIntent().getStringArrayExtra(EXTRA_OEC_INTROS), "--oec-intro");
+            addOecPresentation(args, getIntent().getStringArrayExtra(EXTRA_OEC_OUTROS), "--oec-outro");
+            String mus = getIntent().getStringExtra(EXTRA_OEC_MUSIC);
+            if (mus != null && mus.indexOf('|') > 0) {
+                args.add("--oec-music"); args.add(mus.substring(0, mus.lastIndexOf('|'))); args.add(mus.endsWith("|1") ? "1" : "0");
+            }
+        }
         if (getIntent().getBooleanExtra(EXTRA_VS_AI, false)) { args.add("--vs-ai"); args.add("1"); }
         String playerName = getIntent().getStringExtra(EXTRA_PLAYER_NAME);
         if (playerName != null && !playerName.isEmpty()) { args.add("--player-name"); args.add(playerName); }
@@ -657,6 +707,15 @@ public class OpenBWActivity extends SDLActivity {
         try {
             startLobbyPolling(); // shows the LAN lobby overlay while native is in lobby state
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void addOecPresentation(java.util.List<String> args, String[] list, String flag) {
+        if (list == null) return;
+        for (String l : list) {
+            int bar = l == null ? -1 : l.lastIndexOf('|');
+            if (bar <= 0) continue;
+            args.add(flag); args.add(l.substring(0, bar)); args.add(l.endsWith("|1") ? "1" : "0");
         }
     }
 
@@ -1089,7 +1148,7 @@ public class OpenBWActivity extends SDLActivity {
             // P4: SCBW2 badge -- how many house-rules the host negotiated for this session
             // (a joiner sees it before start, so nobody is surprised by non-vanilla rules).
             int qol = o.optInt("qol", 0);
-            String badge = qol != 0 ? "    SCBW2 ▸ " + Integer.bitCount(qol) : "";
+            String badge = qol != 0 ? "    SCBW2 ▸ " + Integer.bitCount(qol & 0x7F) : "";
             lobbyTitle.setText((o.optBoolean("host") ? S.t("LAN lobby (hostas)") : S.t("LAN lobby")) + badge);
             lobbyMap.setText(S.t("Žemėlapis:  ") + o.optString("map"));
             lobbyStatusTv.setText(o.optString("status"));

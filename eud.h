@@ -250,8 +250,48 @@ static const region regions[] = {
 	{0x006D0FD1, 1, 36 * 12, 0, r_player_struct, false},   // replay header copy
 };
 
+// Words SC:R returns that do not depend on the map or the run (measured in 1.23.9).
+// Several are the values 1.16.1's own init code writes (0x58D708, 0x58D718/1C, 0x640B58, 0x657A9C), so a map that
+// reads them and compares sees what it saw in either build.
+struct scr_word {
+	uint32_t addr, value;
+};
+static const scr_word scr_words[] = {
+	{0x004FE544, 0x15021A00}, {0x005124F0, 0x0000002A}, {0x0051CE84, 0x000003E8}, {0x0057EB68, 0x0057A9A8},
+	{0x0057EB70, 0x0052F5A8}, {0x0058D708, 0x00000001}, {0x0058D718, 0x03030303}, {0x0058D71C, 0x03030303},
+	{0x00640B58, 0x0000000A}, {0x00655AC4, 0x01290123}, {0x00657A9C, 0x0000001F}, {0x0068C14C, 0x000000E4},
+	{0x006BB7CC, 0x00000001},
+	// SC:R heap pointers (UI statics, .dat tables, 0x628444/58): run-specific there, so a private block per word; what
+	// matters is that following one reads zeros, not the null page (which SC:R refuses).
+	{0x006D5A30, 0x1A000000}, {0x006D5CD8, 0x1A010000}, {0x006D5EC8, 0x1A020000}, {0x00628444, 0x1A030000},
+	{0x00628458, 0x1A040000}, {0x0068C1F4, 0x1A050000}, {0x0068C1FC, 0x1A060000}, {0x0068C204, 0x1A070000},
+};
+inline bool scr_word_get(uint32_t addr, uint32_t* v) {
+	for (const scr_word& w : scr_words) if (w.addr == addr) { *v = w.value; return true; }
+	return false;
+}
+
+// What SC:R refuses ("Sorry, this EUD map is not supported", EUD ERROR = ~address), measured one by one: 0x00FFFFFC,
+// 0x006D5BD0 and 0x006BC308. Ranges are not extrapolated: SC:R runs maps that we see touching 0x0-0x43C or 0x72xxxx/0x80xxxx.
+inline bool scr_rejects(uint32_t addr) {
+	return addr - 0x00FFFFFCu < 4u || addr - 0x006D5BD0u < 4u || addr - 0x006BC308u < 4u;
+}
+
 // Where the emulated STR section lives (1.16.1 has it on the heap; maps read 0x5993D4).
 const uint32_t str_base = 0x10000000;
+// With the eudplib runtime: SC:R's EUD emulation keeps it at this fixed address, and SC:R-era eudplib builds
+// link their payload there without reading the pointer (a 1.16.1 build reads the pointer: any base works).
+const uint32_t str_base_scr = 0x191943C8;
+
+// 1.16.1 trigger lists (Storm TSList, statics at 0x51A280, init 0x4FC7F0): per player {0, last node, first
+// node}; a node is {prev, next, trigger (2400 bytes)} and a list ends at a next <= 0 (signed, ~terminator).
+// Execution 0x489450: flags +0x948, current action index = trigger byte 2399 (+0x967); node in run at 0x6509AC.
+const uint32_t trig_lists = 0x0051A280;
+const uint32_t trig_lists_end = trig_lists + 12 * 8;
+const uint32_t trig_current = 0x006509AC;
+const uint32_t trig_node_size = 2408;
+// The map's own triggers get fixed heap addresses here (1.16.1 allocates them; maps only follow the pointers).
+const uint32_t trig_heap_base = 0x08000000;
 
 // Button arrays (20 bytes each: pos, icon, ...) and the button-set table (250 x {count,
 // array, ?}) of the 1.16.1 exe; maps that rewrite them change the command card (UI only).
@@ -276,6 +316,12 @@ inline const region* find_region(uint32_t addr) {
 typedef void (*access_hook_fn)(uint32_t addr, bool write, const region* r, uint32_t value);
 inline access_hook_fn& access_hook() {
 	static access_hook_fn h = nullptr;
+	return h;
+}
+// Optional observer of every trigger node the eudplib runtime executes (harnesses only).
+typedef void (*trig_node_hook_fn)(uint32_t node);
+inline trig_node_hook_fn& trig_node_hook() {
+	static trig_node_hook_fn h = nullptr;
 	return h;
 }
 

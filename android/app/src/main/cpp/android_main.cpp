@@ -26,6 +26,7 @@
 #include "ums_slots.h"
 #include "oe_profile.h"
 #include "oe_extensions.h"
+#include "campaign_carry_json.h"
 
 #include <chrono>
 #include <thread>
@@ -926,6 +927,13 @@ extern "C" int main(int argc, char* argv[]) {
 	a_string game_mode = "melee"; // melee | ums | <trg name: ctf/greed10000/slaughter30/suddendeath/...>
 	a_string campaign_dir;        // e.g. "campaign/terran/terran01" - mission loaded from the MPQ chain
 	a_string oec_mission;         // G11: "oec:<campaign>/<mission>" - a .oecampaign mission (UMS map file); kept in saves
+	// carry-in file + what of it to apply, carry-out file, difficulty index (-1 = none)
+	a_string oec_carry, oec_carry_out, oec_carry_vars;
+	int oec_carry_mask = 0;
+	int oec_difficulty = -1;
+	a_string oec_bundle_dir, oec_music;
+	bool oec_music_loop = true;
+	std::vector<std::pair<a_string, bool>> oec_intros, oec_outros; // schema 2 cinematics: (ref, skippable)
 	int vs_ai = 0;                // melee: non-local active slots run the aiscript melee AI
 	int rgba_sprites = 0;         // v0.22: true-color sprite pass (HD foundation)
 	a_string bot_path;            // v0.24: bot .so playing the enemy slot (overrides vs-ai)
@@ -946,6 +954,7 @@ extern "C" int main(int argc, char* argv[]) {
 	a_string slot_colors_csv;     // per active slot player colour (0..7); index 0 = local (render-only)
 	a_string ums_slots_arg;       // UMS lobby, per map slot 0-7: c computer (default), x closed
 	a_string ums_races_arg;       // UMS lobby, per map slot 0-7 race csv (0 Z,1 T,2 P, else random)
+	a_string ums_colors_arg;      // UMS lobby, per map slot 0-7 colour csv, -1 = the map's (render-only)
 	int ums_local_slot = -1;      // UMS: the human's map slot (.oecampaign mission "player"); -1 = first human slot
 	bool trigger_trace = false;   // v0.62: --trigger-trace, campaign trigger diagnosis
 	bool diag_on = false;         // --diag: in-engine bug-catcher (DIAG), read-only
@@ -1047,6 +1056,18 @@ extern "C" int main(int argc, char* argv[]) {
 		else if (arg == "--game-mode" && i + 1 < argc) game_mode = argv[++i];
 		else if (arg == "--campaign" && i + 1 < argc) campaign_dir = argv[++i];
 		else if (arg == "--oec-mission" && i + 1 < argc) oec_mission = argv[++i];
+		else if (arg == "--oec-carry" && i + 1 < argc) oec_carry = argv[++i];
+		else if (arg == "--oec-carry-out" && i + 1 < argc) oec_carry_out = argv[++i];
+		else if (arg == "--oec-carry-mask" && i + 1 < argc) oec_carry_mask = atoi(argv[++i]);
+		else if (arg == "--oec-carry-vars" && i + 1 < argc) oec_carry_vars = argv[++i];
+		else if (arg == "--oec-difficulty" && i + 1 < argc) oec_difficulty = atoi(argv[++i]);
+		else if (arg == "--oec-bundle" && i + 1 < argc) oec_bundle_dir = argv[++i];
+		else if ((arg == "--oec-intro" || arg == "--oec-outro") && i + 2 < argc) {
+			a_string ref = argv[++i];
+			bool skip = atoi(argv[++i]) != 0;
+			(arg == "--oec-intro" ? oec_intros : oec_outros).push_back({ref, skip});
+		}
+		else if (arg == "--oec-music" && i + 2 < argc) { oec_music = argv[++i]; oec_music_loop = atoi(argv[++i]) != 0; }
 		else if (arg == "--vs-ai" && i + 1 < argc) vs_ai = atoi(argv[++i]);
 		else if (arg == "--rgba-sprites" && i + 1 < argc) rgba_sprites = atoi(argv[++i]);
 		else if (arg == "--bot" && i + 1 < argc) bot_path = argv[++i];
@@ -1066,6 +1087,7 @@ extern "C" int main(int argc, char* argv[]) {
 		else if (arg == "--races" && i + 1 < argc) slot_races_csv = argv[++i];
 		else if (arg == "--ums-slots" && i + 1 < argc) ums_slots_arg = argv[++i];
 		else if (arg == "--ums-races" && i + 1 < argc) ums_races_arg = argv[++i];
+		else if (arg == "--ums-colors" && i + 1 < argc) ums_colors_arg = argv[++i];
 		else if (arg == "--ums-local" && i + 1 < argc) ums_local_slot = atoi(argv[++i]);
 		else if (arg == "--colors" && i + 1 < argc) slot_colors_csv = argv[++i]; // per-slot player colours (render-only)
 		else if (arg == "--trigger-trace") trigger_trace = true;
@@ -1418,6 +1440,8 @@ extern "C" int main(int argc, char* argv[]) {
 			oeext::to_engine_heroes<ext_hero_def>(oe_ext, heroes);
 			auto& abilities = const_cast<global_state&>(*ui.st.global).ext_ability_defs;
 			oeext::to_engine_abilities<ext_ability_def>(oe_ext, abilities);
+			oeext::to_ui_voices(oe_ext, ui.ext_voices);
+			if (!ui.ext_voices.empty()) log("oe extensions: %d types with their own voices\n", (int)ui.ext_voices.size());
 			if (!defs.empty()) log("oe extensions: %d new unit / building types installed\n", (int)defs.size());
 			if (!heroes.empty()) log("oe extensions: %d heroes installed\n", (int)heroes.size());
 			if (!abilities.empty()) log("oe extensions: %d abilities installed\n", (int)abilities.size());
@@ -1532,6 +1556,27 @@ extern "C" int main(int argc, char* argv[]) {
 		ui.leave_through_host = true;   // v1.0.3: "leave game" returns through the main loop, which saves the replay
 		ui.set_volume(volume);
 		ui.set_music_volume(music_volume);
+		{
+			// OS video player: bundled campaign videos and the HD cinematics share it (works without CASC)
+			const char* intdir = SDL_AndroidGetInternalStoragePath();
+			std::string tmp = intdir ? intdir : data_dir.c_str();
+			ui.hd_cine_play_java = [tmp](const std::vector<uint8_t>& b, bool skippable) -> bool {
+				return cine_java::play(b.data(), b.size(), tmp.c_str(), skippable);
+			};
+		}
+		ui.load_mod_overlay_bytes = [&mod_loader](const bwgame::a_string& name, std::vector<uint8_t>& out) -> bool {
+			std::lock_guard<std::mutex> lk(mpq_io_mtx);
+			bwgame::a_string p;
+			if (!mod_loader.loose_find(name, p)) return false;
+			bwgame::a_vector<uint8_t> tmp;
+			mod_loader(tmp, name);
+			out.assign(tmp.begin(), tmp.end());
+			return !out.empty();
+		};
+		if (!oec_mission.empty() && !test_mode) {
+			ui.oec_bundle_dir = oec_bundle_dir;
+			if (!oec_music.empty()) ui.set_music_override(oec_music, oec_music_loop, false);
+		}
 		ui.sfx_volume = sfx_volume < 0 ? 0 : (sfx_volume > 100 ? 100 : sfx_volume);
 		ui.voice_volume = voice_volume < 0 ? 0 : (voice_volume > 100 ? 100 : voice_volume);
 		ui.ui_volume = ui_volume < 0 ? 0 : (ui_volume > 100 ? 100 : ui_volume);
@@ -1614,9 +1659,6 @@ extern "C" int main(int argc, char* argv[]) {
 					// tiled output the CPU-readback path cannot) and gives audio for
 					// free. play_hd_cinematic tries this first and only falls back to
 					// the hd_cine_* HW/SMK chain if it returns false.
-					ui.hd_cine_play_java = [tmp](const std::vector<uint8_t>& b) -> bool {
-						return cine_java::play(b.data(), b.size(), tmp.c_str());
-					};
 				}
 				log("HD tier '%s' (prefix '%s') tiles+sprites+UI+portraits enabled from CASC\n",
 					gfx_tier.c_str(), prefix.empty() ? "(full)" : prefix.c_str());
@@ -1938,11 +1980,21 @@ extern "C" int main(int argc, char* argv[]) {
 					}
 					plan.local_race = local_race;
 					if (!campaign) plan.local_slot = ums_local_slot;
-					ui.st.game->qol.ums_unit_properties = !campaign;   // recorded (qol bit8)
+					ui.st.game->qol.ums_unit_properties = true;   // recorded (qol bit8); campaigns too (zerg01 base invincibility)
 					ums_slots = ums_apply_slots(ui.st, load_funcs.setup_info, plan);
 					chosen_local = ums_slots.local;
 					chosen_enemy = ums_slots.first_enemy;
 					for (size_t i : ums_slots.active) active_slots.push_back(i);
+					{
+						size_t sp = 0;
+						for (size_t i = 0; i != 8 && sp < ums_colors_arg.size(); ++i) {
+							size_t c = ums_colors_arg.find(',', sp);
+							if (c == a_string::npos) c = ums_colors_arg.size();
+							int col = atoi(ums_colors_arg.substr(sp, c - sp).c_str());
+							if (col >= 0 && col < 16) ui.st.players.at(i).color = col;   // 16 rows in tunit.pcx
+							sp = c + 1;
+						}
+					}
 					for (size_t i = 0; i != 8; ++i) if (ums_slots.random_race[i]) ui.loading_slot_random[i] = true;
 					if (chosen_local < 0) error("UMS: map has no open human slot");
 					if (chosen_enemy < 0) chosen_enemy = chosen_local;
@@ -2241,15 +2293,12 @@ extern "C" int main(int argc, char* argv[]) {
 				m.load_bot(bot_path, chosen_enemy);
 			} else if (vs_ai) {
 				// v0.21: every non-local active slot becomes a computer running
-				// the original melee aiscript AI for its race (TMCu/ZMCu/PMCu).
+				// the original melee aiscript AI for its race (TMCx/ZMCx/PMCx in Brood War mode, 0x4ab230).
 				for (size_t k = 1; k < active_slots.size(); ++k) {
 					int slot = (int)active_slots[k];
 					ui.st.players[slot].controller = player_t::controller_computer_game;
 					race_t r = ui.st.players[slot].race;
-					uint32_t id;
-					if (r == race_t::zerg) id = (uint32_t)'Z' | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)'u' << 24);
-					else if (r == race_t::protoss) id = (uint32_t)'P' | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)'u' << 24);
-					else id = (uint32_t)'T' | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)'u' << 24);
+					uint32_t id = ui.ai_melee_script_id(r == race_t::zerg || r == race_t::protoss ? r : race_t::terran, true);   // our games are Brood War mode (replay header is_broodwar = 1)
 					bool ok = ui.ai_start_script(slot, id);
 					if (ok && slot < 8) replay_rs.ai_script[(size_t)slot] = id;   // playback restarts it (trailer v2)
 					log("vs-ai: slot %d race %d id 0x%08x script %s (aiscript %d bytes, bwscript %d bytes)\n",
@@ -2427,8 +2476,29 @@ extern "C" int main(int argc, char* argv[]) {
 			// by a vanilla engine (SC:R .rep) desyncs if it runs during playback. The
 			// reptags harness caught exactly that regression (herO_Light sel_null 1->2043).
 			q.worker_rally_split    = (qol_bits >> 6) & 1;
+			q.eud_runtime           = (qol_bits >> 15) & 1;
 			log("SCBW2 qol bits=%d (multiselect=%d grouprally=%d)\n", qol_bits,
 			    (int)q.multi_building_select, (int)q.group_rally);
+		}
+
+		// the carry and difficulty an .oecampaign mission starts with, applied at frame 0 and
+		// recorded in the replay trailer. Without the arguments nothing here runs.
+		if (replay_path.empty() && !net_mode && !oec_mission.empty() && (!oec_carry.empty() || oec_difficulty >= 0)) {
+			bwgame::campaign_ctx_t cc;
+			if (oec_difficulty >= 0) { cc.has_difficulty = true; cc.difficulty = oec_difficulty; }
+			std::string text;
+			if (!oec_carry.empty() && oec_carry_mask > 0 && campaign_carry_json::read_file(oec_carry.c_str(), text)) {
+				std::string cerr;
+				if (!campaign_carry_json::from_json(text, (uint32_t)oec_carry_mask, campaign_carry_json::split_vars(oec_carry_vars.c_str()),
+						m.local_player, cc, &cerr))
+					log("oecampaign: carry file refused: %s\n", cerr.c_str());
+			} else if (!oec_carry.empty() && oec_carry_mask > 0) log("oecampaign: carry file %s not readable\n", oec_carry.c_str());
+			if (cc.any()) {
+				ui.apply_campaign_ctx(cc);
+				replay_rs.carry = cc;
+				log("oecampaign: carry mask %d, difficulty %d, %d heroes, %d vars\n", cc.has_carry ? (int)cc.mask : 0,
+					cc.has_difficulty ? cc.difficulty : -1, (int)cc.heroes.size(), (int)cc.vars.size());
+			}
 		}
 
 		if (net_mode) {
@@ -2759,6 +2829,7 @@ extern "C" int main(int argc, char* argv[]) {
 				q.unlimited_selection   = (nq >> 3) & 1;
 				q.smart_cast            = (nq >> 4) & 1;
 				q.eud_requirements      = ((sync_st.start_game_qol >> 12) & 1) && req_tables;
+				q.eud_runtime           = (sync_st.start_game_qol >> 15) & 1;
 			});
 			if (sync_st.start_game_qol)
 				log("SCBW2 qol negotiated over LAN: host bits=%u\n", (unsigned)sync_st.start_game_qol);
@@ -2959,7 +3030,7 @@ extern "C" int main(int argc, char* argv[]) {
 						| (q.auto_worker ? 32u : 0u) | (q.worker_rally_split ? 64u : 0u) | (q.smart_rally ? 128u : 0u)
 						| (q.ums_unit_properties ? 256u : 0u) | (ui.st.game->oescript.loaded ? 512u : 0u)
 						| (q.trigger_pause ? 1024u : 0u) | 2048u   // bit11: game-second trigger timers
-						| (q.eud_requirements ? 4096u : 0u)
+						| (q.eud_requirements ? 4096u : 0u) | (q.eud_runtime ? 32768u : 0u)
 						| (q.eud_local_player >= 0 && q.eud_local_player < 12 ? 8192u | ((uint32_t)q.eud_local_player << 16) : 0u);
 					replay_rs.eud_set_log = ui.eud_set_log;   // Current Button Set changes (trailer, qol bit14)
 				}
@@ -2999,6 +3070,7 @@ extern "C" int main(int argc, char* argv[]) {
 			test_result = "quit";
 			if (test_frames >= 0) m.stop_frame = test_frames;
 		}
+		bool oec_intro_pending = !oec_mission.empty() && !test_mode && !oec_intros.empty();
 		bool intro_cine_pending = !m.intro_cinematic.empty();
 		a_string intro_cine = m.intro_cinematic;
 		m.intro_cinematic.clear();
@@ -3051,6 +3123,10 @@ extern "C" int main(int argc, char* argv[]) {
 				intro_cine_pending = false;
 				bool ok = ui.play_cinematic(intro_cine);
 				log("cinematic: %s -> %s\n", intro_cine.c_str(), ok ? "played" : "skipped");
+			}
+			if (oec_intro_pending) {
+				oec_intro_pending = false;
+				for (auto& ci : oec_intros) ui.play_oec_cinematic(ci.first, ci.second);
 			}
 			// Faze 4.7: NOT in a LAN game -- the warm blocks the loop, which would
 			// stall the lockstep sync (peers wait on us) and could miss heartbeats and
@@ -3132,9 +3208,16 @@ extern "C" int main(int argc, char* argv[]) {
 					FILE* of = fopen(opath.c_str(), "wb");
 					if (of) {
 						fprintf(of, "%s\n%s\n", oec_mission.c_str(), m.game_won ? "victory" : "defeat");
+						if (!ui.st.oes.next_mission.empty()) fprintf(of, "%s\n", ui.st.oes.next_mission.c_str());
 						fclose(of);
 					}
 					log("oecampaign: %s -> %s\n", oec_mission.c_str(), m.game_won ? "victory" : "defeat");
+					if (!oec_carry_out.empty() && m.local_player >= 0 && m.local_player < 12) {
+						bwgame::campaign_ctx_t cc = ui.collect_campaign_ctx(m.local_player, 15);
+						campaign_carry_json::merged_vars(ui.st.oes, cc);
+						std::string nx(ui.st.oes.next_mission.c_str(), ui.st.oes.next_mission.size());
+						campaign_carry_json::write_file(oec_carry_out.c_str(), campaign_carry_json::to_json(cc, nx));
+					}
 				}
 				if (!campaign && oec_mission.empty() && !test_mode) {
 					int lp = m.local_player;
@@ -3240,6 +3323,9 @@ extern "C" int main(int argc, char* argv[]) {
 				}
 				save_recorded_replay();
 				if (net_mode) net.leave_game(server);
+				if (m.game_won && !oec_mission.empty() && !test_mode && !oec_outros.empty()) {
+					for (auto& co : oec_outros) ui.play_oec_cinematic(co.first, co.second);
+				}
 				// v0.26: race finale cinematic (campaign only), then stats.
 				if (m.game_won && !m.pending_cinematic.empty()) {
 					if (ui.play_cinematic(m.pending_cinematic))

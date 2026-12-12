@@ -213,6 +213,22 @@ struct trace {
 		}
 		write(s + "]}", true);
 	}
+	// Live Set Mission Objectives text (Campaign Studio flow test); "t" repeats "ev" for readers keyed on it.
+	void objectives_text(int frame, int player, const std::string& text, const std::string& source = "classic", const std::string& id = std::string(), const char* state = nullptr) {
+		std::string s = "{\"ev\":\"objectivesText\",\"t\":\"objectives\",\"f\":" + std::to_string(frame) + ",\"player\":" + std::to_string(player)
+			+ ",\"source\":" + jstr(source) + ",\"text\":" + jstr(text);
+		if (!id.empty()) s += ",\"id\":" + jstr(id);
+		if (state) s += ",\"state\":" + jstr(state);
+		write(s + "}");
+	}
+	void carry_applied(int mask, int difficulty, int minerals, int gas, int upgrade_levels, int tech, int heroes, int vars) {
+		write("{\"ev\":\"carryApplied\",\"t\":\"carryApplied\",\"f\":0,\"mask\":" + std::to_string(mask) + ",\"difficulty\":" + std::to_string(difficulty)
+			+ ",\"minerals\":" + std::to_string(minerals) + ",\"gas\":" + std::to_string(gas) + ",\"upgradeLevels\":" + std::to_string(upgrade_levels)
+			+ ",\"tech\":" + std::to_string(tech) + ",\"heroes\":" + std::to_string(heroes) + ",\"vars\":" + std::to_string(vars) + "}", true);
+	}
+	void diag(int frame, const std::string& kind, const std::string& detail) {
+		write("{\"ev\":\"diag\",\"t\":\"diag\",\"f\":" + std::to_string(frame) + ",\"kind\":" + jstr(kind) + ",\"detail\":" + jstr(detail) + "}");
+	}
 	void end(const std::string& result, int frame, uint32_t rand, uint64_t hash, int units,
 			const std::string& message = std::string(), const std::string& replay = std::string()) {
 		if (!f || ended) return;
@@ -233,6 +249,7 @@ struct trace {
 		if (!f || ended) return;
 		int fr, p, a, b, c, d, e, g, h, i, j, k;
 		char tok[16];
+		long long ll = 0;
 		if (sscanf(s, "trace f%d p%d TRIGGER FIRES trig#%d", &fr, &p, &a) == 3) {
 			if (!room()) return;
 			std::string acts = "[";
@@ -275,6 +292,13 @@ struct trace {
 		} else if (sscanf(s, "oes f%d s%d @run %d %n", &fr, &a, &b, &k) == 3) {
 			if (!room()) return;
 			write("{\"ev\":\"scriptRun\",\"f\":" + std::to_string(fr) + ",\"h\":" + std::to_string(b) + ",\"label\":" + jstr(strip(s + k)) + "}");
+		} else if (sscanf(s, "oes f%d s%d persist %lld %n", &fr, &a, &ll, &k) == 3) {
+			if (!room()) return;
+			write("{\"ev\":\"persist\",\"f\":" + std::to_string(fr) + ",\"sf\":" + std::to_string(a) + ",\"name\":" + jstr(strip(s + k))
+				+ ",\"value\":" + std::to_string(ll) + "}");
+		} else if (k = 0, sscanf(s, "oes f%d s%d campaign.next %n", &fr, &a, &k) == 2 && k > 0) {
+			if (!room()) return;
+			write("{\"ev\":\"next\",\"f\":" + std::to_string(fr) + ",\"sf\":" + std::to_string(a) + ",\"mission\":" + jstr(strip(s + k)) + "}");
 		} else if (sscanf(s, "oes f%d s%d %n", &fr, &a, &k) == 2) {
 			if (!room()) return;
 			write("{\"ev\":\"script\",\"f\":" + std::to_string(fr) + ",\"sf\":" + std::to_string(a) + ",\"text\":" + jstr(strip(s + k)) + "}");

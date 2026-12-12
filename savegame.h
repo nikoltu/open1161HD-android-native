@@ -50,7 +50,7 @@ namespace bwgame {
 namespace savegame {
 
 static const uint32_t magic = 0x57424f21;   // "!OBW"
-static const uint32_t format_version = 1;
+static const uint32_t format_version = 16; // 16: free unit slots keep their bytes, 15: running trigger as index, 14: dropship transport state, trigger pause/cp state, worker_rally, 13: unit map_placed, 2: AI region records, 3: AI region attack frame, 4: guard lists + reach cache, 5: region requests + slot tags, 6: attack state, 7: town goal table, 8: AI request budget, 9: AI train hint, goal classes, default build, 10: base location table, 11: AI attack and elapsed times in seconds, 12: AI thread kill flags, gencmd location, transports_off, creep bit
 
 // --- visitors --------------------------------------------------------
 
@@ -107,6 +107,25 @@ void field(reader_t& v, a_vector<T>& x) {
 	size_t n = v.u32();
 	x.resize(n);
 	if (n) v.bytes(x.data(), n * sizeof(T));
+}
+
+// AI region records: the fixed 0x2c-byte part, then the guard list.
+inline void field(writer_t& v, a_vector<state::ai_region_t>& x) {
+	v.u32((uint32_t)x.size());
+	for (auto& r : x) {
+		v.bytes(static_cast<state::ai_region_pod*>(&r), sizeof(state::ai_region_pod));
+		field(v, r.guards);
+	}
+}
+inline void field(reader_t& v, a_vector<state::ai_region_t>& x) {
+	size_t n = v.u32();
+	if (n > 5000) { v.failed = true; return; }
+	x.clear();
+	x.resize(n);
+	for (auto& r : x) {
+		v.bytes(static_cast<state::ai_region_pod*>(&r), sizeof(state::ai_region_pod));
+		field(v, r.guards);
+	}
 }
 
 template<typename K, typename T>
@@ -246,7 +265,24 @@ void visit_copyable(state& st, V& v) {
 	field(v, st.last_error_player);
 	field(v, st.last_error_frame);
 	field(v, st.trigger_timer);
-	field(v, st.running_triggers);
+	field(v, st.trigger_cp);
+	field(v, st.trigger_cp_live);
+	field(v, st.trigger_paused);
+	field(v, st.trigger_pause_ticks);
+	field(v, st.trigger_ticks);
+	// running_trigger::t points into game_st.triggers (rebuilt on load): store it as an index
+	for (auto& rv : st.running_triggers) {
+		uint32_t n = v.io_u32((uint32_t)rv.size());
+		if (V::reading) rv.resize(n);
+		for (auto& rt : rv) {
+			field(v, rt.actions);
+			field(v, rt.flags);
+			field(v, rt.current_action_index);
+			auto* base = st.game->triggers.data();
+			uint32_t i = v.io_u32(rt.t ? (uint32_t)(rt.t - base) : ~0u);
+			if (V::reading) rt.t = i < st.game->triggers.size() ? base + i : nullptr;
+		}
+	}
 	field(v, st.trigger_wait_timers);
 	field(v, st.trigger_waiting);
 	field(v, st.active_orders_size);
@@ -285,6 +321,7 @@ void visit_copyable(state& st, V& v) {
 		field(v, ai.town_pos);
 		field(v, ai.threads);
 		field(v, ai.build_goals);
+		field(v, ai.town_goals);
 		field(v, ai.attack_group);
 		field(v, ai.upgrade_goals);
 		field(v, ai.tech_goals);
@@ -303,7 +340,47 @@ void visit_copyable(state& st, V& v) {
 		field(v, ai.attack_targets);
 		field(v, ai.attack_target_rr);
 		field(v, ai.last_attack_frame);
+		field(v, ai.region_default);
+		field(v, ai.last_attacked_frame);
+		field(v, ai.region_counter);
+		field(v, ai.region_busy);
+		field(v, ai.requests);
+		field(v, ai.defense_build);
+		field(v, ai.attack_wanted);
+		field(v, ai.attack_region);
+		field(v, ai.attack_frame);
+		field(v, ai.attack_cooldown);
+		field(v, ai.attack_no_target);
+		field(v, ai.attack_budget);
+		field(v, ai.target_expansion);
+		field(v, ai.main_ran);
+		field(v, ai.farms_notiming);
+		field(v, ai.budget_min);
+		field(v, ai.budget_gas);
+		field(v, ai.budget_sup);
+		field(v, ai.place_fail);
+		field(v, ai.train_hint);
+		field(v, ai.default_build_off);
+		field(v, ai.gencmd_area);
+		field(v, ai.transports_off);
+		field(v, ai.creep_flag);
+		field(v, ai.transport_phase);
+		field(v, ai.transport_ship);
+		field(v, ai.transport_target);
+		field(v, ai.transport_since);
 	}
+	field(v, st.ai_slots);
+	for (auto& rs : st.ai_regions) field(v, rs);
+	field(v, st.ai_region_cursor_player);
+	field(v, st.ai_region_cursor_region);
+	for (auto& rr : st.ai_reach) field(v, rr);
+	field(v, st.ai_reach_frame);
+	field(v, st.ai_reach_src);
+	field(v, st.ai_main_countdown);
+	field(v, st.ai_main_player);
+	field(v, st.ai_bases_ready);
+	field(v, st.ai_base_count);
+	field(v, st.ai_bases);
 	// Only a map with a script has this, so a classic save stays byte-identical.
 	if (st.game && st.game->oescript.loaded) field(v, st.oes);
 	// Only a game with Extended heroes has this.
@@ -452,8 +529,9 @@ struct object_io {
 	}
 	void region_ring(a_circular_vector<const regions_t::region*>& r) {
 		auto& regs = st.game->regions.regions;
-		if (V::reading) { uint32_t n = u32(0); r.clear(); for (uint32_t i = 0; i != n; ++i) { uint32_t idx = u32(0); r.push_back(&regs[idx]); } }
-		else { u32((uint32_t)r.size()); for (auto* rg : r) u32((uint32_t)rg->index); }
+		// create_single_step_path stores a null region: encode it as ~0
+		if (V::reading) { uint32_t n = u32(0); r.clear(); for (uint32_t i = 0; i != n; ++i) { uint32_t idx = u32(0); r.push_back(idx == ~0u ? nullptr : &regs[idx]); } }
+		else { u32((uint32_t)r.size()); for (auto* rg : r) u32(rg ? (uint32_t)rg->index : ~0u); }
 	}
 
 	// ---- per-type payloads --------------------------------------------
@@ -540,6 +618,7 @@ struct object_io {
 		tt_ref(u.building.researching_type);
 		upt_ref(u.building.upgrading_type);
 		target(u.building.rally);
+		target(u.building.worker_rally);
 		if (u.unit_type) {
 			if (funcs.unit_is_nydus(&u)) {
 				uref(u.building.nydus.exit);
@@ -637,6 +716,30 @@ struct object_io {
 		}
 	}
 
+	// A free slot keeps the dead object's bytes, and create paths do not reset every field
+	// (unit_id_generation, terrain_no_collision_bounds, velocity directions...), so they
+	// carry over into the next spawn at that slot. state_copier copies them; so do we.
+	template<typename Cont, typename Visit>
+	void container_free_slots(Cont& cont, Visit visit) {
+		if (V::reading) {
+			uint32_t n = u32(0);
+			for (uint32_t i = 0; i != n; ++i) {
+				uint32_t idx = u32(0);
+				auto& e = *cont.get(idx);
+				auto lk = e.link;   // the free list threads through it; raw() would overwrite it
+				visit(e);
+				e.link = lk;
+			}
+		} else {
+			uint32_t n = 0; for (auto& e : cont.free_list) { (void)e; ++n; } u32(n);
+			for (auto& e : cont.free_list) { u32((uint32_t)e.index); visit(e); }
+		}
+	}
+	template<typename Cont, typename Visit>
+	void container_free_lists(Cont& cont, Visit visit) {
+		for (auto& e : cont.free_list) visit(*cont.get((uint32_t)e.index));
+	}
+
 	// Second pass over the SAME occupied set (recomputed from the container,
 	// which is identical on save and load after the data pass), with NO stream
 	// prefix -- the visitor writes only the intrusive-list contents. Iteration
@@ -725,6 +828,7 @@ struct object_io {
 		// C. object DATA (raw + non-list refs). Every object is raw-loaded here
 		// BEFORE any list push clobbers its link bytes.
 		container_occupied(st.units_container,   [&](unit_t& x)   { unit_data(x); });
+		container_free_slots(st.units_container, [&](unit_t& x)   { unit_data(x); });
 		container_occupied(st.bullets_container, [&](bullet_t& x) { bullet(x); });
 		container_occupied(st.sprites_container, [&](sprite_t& x) { sprite_data(x); });
 		container_occupied(st.images_container,  [&](image_t& x)  { image(x); });
@@ -739,6 +843,7 @@ struct object_io {
 		}
 		// E. embedded intrusive lists, now that every object is raw-loaded
 		container_lists(st.units_container,   [&](unit_t& x)   { unit_lists(x); });
+		container_free_lists(st.units_container, [&](unit_t& x) { unit_lists(x); });
 		container_lists(st.sprites_container, [&](sprite_t& x) { sprite_lists(x); });
 		// F. root lists
 		roots();

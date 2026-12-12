@@ -633,6 +633,7 @@ struct unit_t: flingy_t {
 	int ab_bonus;       // timed damage bonus, until frame ab_bonus_until
 	int ab_bonus_until;
 	int hero_attr[3];   // API 3: strength, agility, intelligence
+	bool map_placed;    // placed by the map's UNIT section (neutral handover only applies to these)
 	int last_attacking_player;
 	int secondary_order_timer;
 	int user_action_flags;

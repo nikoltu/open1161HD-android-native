@@ -132,9 +132,9 @@ inline bool ums_player_runs_ai_script(const state& st, int player) {
 	return false;
 }
 
-inline uint32_t ums_melee_ai_script_id(race_t r) {
+inline uint32_t ums_melee_ai_script_id(race_t r, bool expansion) {
 	char c = r == race_t::zerg ? 'Z' : r == race_t::protoss ? 'P' : 'T';
-	return (uint32_t)c | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)'u' << 24);
+	return (uint32_t)c | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)(expansion ? 'x' : 'u') << 24);
 }
 
 // After the load: a lobby computer that got a melee base and has no AI script
@@ -145,7 +145,7 @@ std::array<uint32_t, 8> ums_start_lobby_ai(funcs_T& funcs, const state& st, cons
 	for (size_t i = 0; i != 8; ++i) {
 		if (!r.lobby_computer[i] || !setup_info.create_melee_units_for_player[i]) continue;
 		if (ums_player_runs_ai_script(st, (int)i)) continue;
-		uint32_t id = ums_melee_ai_script_id(st.players[i].race);
+		uint32_t id = ums_melee_ai_script_id(st.players[i].race, true);   // Brood War mode, as the replay header says
 		if (funcs.ai_start_script((int)i, id)) started[i] = id;
 	}
 	return started;

@@ -309,6 +309,8 @@ public class SetupActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         S.setLanguage(prefs().getString("lang", S.EN));
+        if (Kit.gamepadAllowed(this))
+            for (String f : OeCampaigns.selfCheck()) android.util.Log.w("OpenBW", "OeCampaigns self-check failed: " + f);
 
         // Phones: the launcher is landscape like the game, so
         // the two never fight over the rotation. Held upright at launch, the activity is
@@ -552,9 +554,23 @@ public class SetupActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (rotatingToLandscape) return;
+        // debug-only automation: adb ... -e oecImport /sdcard/x.oecampaign installs a bundle
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            String oec = getIntent().getStringExtra("oecImport");
+            if (oec != null) {
+                getIntent().removeExtra("oecImport");
+                importOecampaigns(java.util.Collections.singletonList(Uri.fromFile(new File(oec))));
+            }
+        }
         if (prefs().getBoolean("inGame", false)) prefs().edit().putBoolean("inGame", false).apply();
         if (!gateMode) MenuAudio.resume();
         // v0.31: fold a finished melee/LAN game's result into profile stats.
@@ -576,6 +592,7 @@ public class SetupActivity extends Activity {
             if (!ep.isEmpty()) prefs().edit().putString("returnToEpisode", ep).apply();
         }
         if (launchIfPending()) return;   // Restart / Continue from the campaign score screen
+        showOecEndingIfPending();
         // v0.83.015: if we came back from a campaign mission and the activity
         // was NOT recreated (onCreate did not run -- the S8U case), land on the
         // episode's mission list instead of whatever tab was last shown.
@@ -628,6 +645,7 @@ public class SetupActivity extends Activity {
     private int[] umsOwnr, umsSide;       // per slot 0-7 (OWNR 5 computer, 6 human; SIDE 5 user selectable)
     private final int[] umsKind = new int[8];   // other human slots: 0 Computer (default), 1 Closed
     private final int[] umsRace = new int[8];   // RACE_VALUES value per slot
+    private final int[] umsColor = new int[8];  // picked colour per slot; -1 = the map's own
     private boolean umsAutoMode;          // the mode went to UMS because of the map pick
     private LinearLayout spCountRow, modeBox;
     private int mpSub = 0;                // MULTIPLAYER sub-screen: 0 = Create, 1 = Join
@@ -797,6 +815,7 @@ public class SetupActivity extends Activity {
         addQolChip(chips, S.t(">12 pažymėjimas"), S.t("Iki 72 vienetų pažymėjime"), "qol_unlimitedsel", true);
         addQolChip(chips, S.t("Auto-darbininkai"), S.t("Auto-worker — automatiškai gamina darbininkus (tik SP)"), "qol_autoworker", false);
         addQolChip(chips, S.t("Kelių pastatų žymėjimas"), S.t("Kelių pastatų žymėjimas — pastatai vienoje selekcijoje"), "qol_multiselect", false);
+        addQolChip(chips, S.t("EUD žemėlapiai"), S.t("EUD žemėlapiai — atmintis kaip SC:R (eudplib žemėlapiams)"), "qol_eudruntime", true);
         cards[2].addView(chips);
 
         ScrollView psv = new ScrollView(this);
@@ -1239,6 +1258,7 @@ public class SetupActivity extends Activity {
         umsSide = side;
         java.util.Arrays.fill(umsKind, 0);
         java.util.Arrays.fill(umsRace, 5);
+        java.util.Arrays.fill(umsColor, -1);
         // a scenario map opens in Use Map Settings; the mode stays changeable
         if (activeTab == TAB_SINGLE) {
             String mode = prefs().getString("gameMode", "melee");
@@ -1278,20 +1298,37 @@ public class SetupActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(6), 0, dp(6));
+        int side = umsSide[slot];
+        boolean plays = local || mapComputer || umsKind[slot] == 0;
+        boolean fixedRace = plays && side >= 0 && side <= 2;
+        // Identity portrait as in the melee rows: mine = the profile's; a computer = a unit by
+        // race (a map computer runs the map's own AI: the advisor); Random = static.
+        final PortraitView pv = new PortraitView(this);
+        pv.setScale(rowPortraitScale());
+        final int shownColor = umsColor[slot] >= 0 ? umsColor[slot] : slot % PLAYER_COLORS.length;
+        pv.setBorderColor(PLAYER_COLORS[shownColor]);
+        File gameDir = getExternalFilesDir(null);
+        int portraitRace = fixedRace ? side : local ? spSlotRace(0) : umsRace[slot];
+        pv.setPortrait(gameDir, local ? PortraitStore.activeId(prefs(), activeProfile(), gameDir)
+                : PortraitStore.aiPortrait(mapComputer ? -1 : spAiLevel(), portraitRace));
+        if (!plays) pv.setAlpha(0.35f);
+        row.addView(pv);
         LinearLayout who = new LinearLayout(this);
         who.setOrientation(LinearLayout.VERTICAL);
-        who.setPadding(0, 0, dp(8), 0);
+        who.setPadding(dp(12), 0, dp(8), 0);
         TextView name = kit.text(local ? activeProfile() : S.t("Slotas") + " " + (slot + 1), Color.WHITE, 15);
         name.setTypeface(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD);
         name.setSingleLine(true);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         who.addView(name);
-        int side = umsSide[slot];
-        boolean plays = local || mapComputer || umsKind[slot] == 0;
-        boolean fixedRace = plays && side >= 0 && side <= 2;
         String cap = local ? S.t("tu") : mapComputer ? S.t("Žemėlapio kompiuteris") : S.t("Žaidėjo slotas");
         who.addView(kit.text(cap, Kit.TEXT2, 11));
         row.addView(who, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // per-slot colour (render-only, via --ums-colors); untouched = the map's own colour
+        if (plays) row.addView(colorDropdown(shownColor, -1, true, idx -> {
+            umsColor[slot] = idx;
+            pv.setBorderColor(PLAYER_COLORS[idx % PLAYER_COLORS.length]);
+        }));
         // an open slot: Computer / Closed on its own line, so the name keeps its width on a phone
         LinearLayout seg = null;
         if (!local && !mapComputer) {
@@ -1332,6 +1369,9 @@ public class SetupActivity extends Activity {
         }
         i.putExtra(OpenBWActivity.EXTRA_UMS_SLOTS, k.toString());
         i.putExtra(OpenBWActivity.EXTRA_UMS_RACES, rc.toString());
+        StringBuilder cc = new StringBuilder();
+        for (int s = 0; s < 8; s++) { if (s > 0) cc.append(','); cc.append(umsColor[s]); }
+        i.putExtra(OpenBWActivity.EXTRA_UMS_COLORS, cc.toString());
     }
 
     private String opponentShortLabel() {
@@ -1517,6 +1557,7 @@ public class SetupActivity extends Activity {
         addQolChip(chips, "Smart-cast", S.t("Smart-cast — burtą meta tik geriausios energijos casteris"), "qol_smartcast", true);
         addQolChip(chips, S.t(">12 pažymėjimas"), S.t("Iki 72 vienetų pažymėjime"), "qol_unlimitedsel", true);
         addQolChip(chips, S.t("Kelių pastatų žymėjimas"), S.t("Kelių pastatų žymėjimas — pastatai vienoje selekcijoje"), "qol_multiselect", false);
+        addQolChip(chips, S.t("EUD žemėlapiai"), S.t("EUD žemėlapiai — atmintis kaip SC:R (eudplib žemėlapiams)"), "qol_eudruntime", true);
         hc.addView(chips);
         ScrollView hsv = new ScrollView(this);
         hsv.setNestedScrollingEnabled(true);
@@ -2159,6 +2200,7 @@ public class SetupActivity extends Activity {
         // select action keeps every building. Safe since P5 (v0.101.001) -- the .rep
         // trailer stores game_state::qol and playback restores it. Default OFF.
         if (prefs().getBoolean("qol_multiselect", false)) b |= 1;
+        if (prefs().getBoolean("qol_eudruntime", true)) b |= 1 << 15; // eudplib runtime (sim; only maps with EUD triggers; recorded in the .rep trailer)
         return b;
     }
 
@@ -2184,13 +2226,25 @@ public class SetupActivity extends Activity {
 
     // G11: a .oecampaign mission is its bundled map played as UMS; --oec-mission tells the
     // native side to report the result (oec-result.txt) and keeps the context in saves.
-    private void launchOecMission(String key) {
+    private void launchOecMission(String key) { launchOecMission(key, false); }
+
+    private void launchOecMission(final String key, boolean picked) {
         Object[] cm = oecMission(key);
         if (cm == null) {
             Kit.toast(this, S.t("Šios kampanijos misijos nebėra."), Toast.LENGTH_LONG);
             return;
         }
-        File map = ((OeCampaigns.Campaign) cm[0]).mapFile((OeCampaigns.Mission) cm[1]);
+        final OeCampaigns.Campaign oc = (OeCampaigns.Campaign) cm[0];
+        String why = oecBlocker(oc);
+        if (why != null) { Kit.toast(this, why, Toast.LENGTH_LONG); return; }
+        java.util.Set<String> modSet = oecModSet(oc);
+        String conflict = oecModConflict(modSet);
+        if (conflict != null) { Kit.toast(this, conflict, Toast.LENGTH_LONG); return; }
+        if (!oc.difficulties.isEmpty() && !picked) {
+            boolean fresh = key.equals(oc.key(oc.entry)) && !getCampaignDone().contains(key);
+            if (fresh || oecDifficultyStored(oc) == null) { pickOecDifficulty(oc, () -> launchOecMission(key, true)); return; }
+        }
+        File map = oc.mapFile((OeCampaigns.Mission) cm[1], oecDifficulty(oc));
         if (!map.isFile()) {
             Kit.toast(this, S.t("Šios kampanijos misijos nebėra."), Toast.LENGTH_LONG);
             return;
@@ -2204,12 +2258,186 @@ public class SetupActivity extends Activity {
         Intent ci = new Intent(this, OpenBWActivity.class);
         ci.putExtra(OpenBWActivity.EXTRA_MAP, map.getAbsolutePath());
         ci.putExtra(OpenBWActivity.EXTRA_OEC_MISSION, key);
+        addOecCarryExtras(ci, oc, key);
+        addOecPresentationExtras(ci, oc, om, key);
         addCommonExtras(ci);
+        if (!oc.requiresMods.isEmpty()) ci.putExtra(OpenBWActivity.EXTRA_MODS, android.text.TextUtils.join(",", modSet));
+        if (oc.houseQol >= 0) {
+            boolean userSet = false;
+            for (String k : prefs().getAll().keySet()) if (k.startsWith("qol_")) { userSet = true; break; }
+            ci.putExtra("qol", (oc.houseLock || !userSet ? oc.houseQol : qolBits()) | (qolBits() & (1 << 15)));
+        }
         ci.putExtra(OpenBWActivity.EXTRA_GAME_MODE, "ums");
         // a map SIDE race wins in the engine anyway; this is the race for a selectable slot
         ci.putExtra(OpenBWActivity.EXTRA_RACE, rr[0]);
         if (om.player >= 0 && om.player < 8) ci.putExtra(OpenBWActivity.EXTRA_UMS_LOCAL, om.player);
         startActivity(ci);
+    }
+
+    // the engine plays these (edge cinematic, intro; outro and ending after a victory) and swaps the music.
+    private String oecEdgeCineKey(String missionKey) { return "p." + activeProfile() + ".oecEdgeCine." + missionKey; }
+
+    private void addOecPresentationExtras(Intent ci, OeCampaigns.Campaign c, OeCampaigns.Mission m, String key) {
+        if (c.dir != null) ci.putExtra(OpenBWActivity.EXTRA_OEC_BUNDLE, c.dir.getAbsolutePath());
+        java.util.ArrayList<String> intros = new java.util.ArrayList<>(), outros = new java.util.ArrayList<>();
+        String edge = prefs().getString(oecEdgeCineKey(key), "");
+        if (!edge.isEmpty()) { intros.add(edge); prefs().edit().remove(oecEdgeCineKey(key)).apply(); }
+        if (!m.intro.isEmpty()) intros.add(m.intro + (m.introSkippable ? "|1" : "|0"));
+        if (!m.outro.isEmpty()) outros.add(m.outro + (m.outroSkippable ? "|1" : "|0"));
+        OeCampaigns.Edge win = c.next(m.id, "victory");
+        if ((win == null || win.to.isEmpty()) && !c.endingCinematic.isEmpty()) outros.add(c.endingCinematic + "|1");
+        if (!intros.isEmpty()) ci.putExtra(OpenBWActivity.EXTRA_OEC_INTROS, intros.toArray(new String[0]));
+        if (!outros.isEmpty()) ci.putExtra(OpenBWActivity.EXTRA_OEC_OUTROS, outros.toArray(new String[0]));
+        if (!m.musicTrack.isEmpty()) ci.putExtra(OpenBWActivity.EXTRA_OEC_MUSIC, m.musicTrack + (m.musicLoop ? "|1" : "|0"));
+    }
+
+    // the carry file the previous mission left (what its edge allows) goes in; this mission's goes out
+    // next to it and is committed only when an edge is followed (consumeOecResult), so a Retry starts from the same carry.
+    private File oecCarryBank(OeCampaigns.Campaign c) {
+        File d = new File(getExternalFilesDir(null), "oec-carry");
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        return new File(d, (activeProfile() + "." + c.id).replaceAll("[^A-Za-z0-9._-]", "_") + ".json");
+    }
+
+    private String oecCarryMaskKey(String missionKey) { return "p." + activeProfile() + ".oecCarryMask." + missionKey; }
+    private String oecCarryVarsKey(String missionKey) { return "p." + activeProfile() + ".oecCarryVars." + missionKey; }
+
+    private void addOecCarryExtras(Intent ci, OeCampaigns.Campaign c, String key) {
+        File bank = oecCarryBank(c);
+        File out = new File(bank.getPath() + ".out");
+        //noinspection ResultOfMethodCallIgnored
+        out.delete();
+        OeCampaigns.Mission m = c.mission(OeCampaigns.split(key)[1]);
+        boolean fresh = m != null && m.id.equals(c.entry) && !getCampaignDone().contains(key)
+                && !prefs().getStringSet(cReachedKey(), new java.util.HashSet<>()).contains(key);
+        if (fresh) {
+            //noinspection ResultOfMethodCallIgnored
+            bank.delete();
+            prefs().edit().remove(oecCarryMaskKey(key)).remove(oecCarryVarsKey(key)).apply();
+        }
+        ci.putExtra(OpenBWActivity.EXTRA_OEC_CARRY_OUT, out.getAbsolutePath());
+        int mask = prefs().getInt(oecCarryMaskKey(key), 0);
+        if (mask > 0 && bank.isFile()) {
+            ci.putExtra(OpenBWActivity.EXTRA_OEC_CARRY, bank.getAbsolutePath());
+            ci.putExtra(OpenBWActivity.EXTRA_OEC_CARRY_MASK, mask);
+            String vars = prefs().getString(oecCarryVarsKey(key), "");
+            if (!vars.isEmpty()) ci.putExtra(OpenBWActivity.EXTRA_OEC_CARRY_VARS, vars);
+        }
+        if (!c.difficulties.isEmpty()) {
+            String d = oecDifficulty(c);
+            for (int i = 0; i < c.difficulties.size(); ++i) if (c.difficulties.get(i)[0].equals(d)) ci.putExtra(OpenBWActivity.EXTRA_OEC_DIFFICULTY, i);
+        }
+    }
+
+    // After a mission: the edge's carry becomes the next mission's, or the mission's carry is dropped (retry / end).
+    private void commitOecCarry(OeCampaigns.Campaign c, String next, OeCampaigns.Edge edge) {
+        File bank = oecCarryBank(c);
+        File out = new File(bank.getPath() + ".out");
+        if (!out.isFile()) return;
+        if (next.isEmpty()) { //noinspection ResultOfMethodCallIgnored
+            out.delete(); return; }
+        //noinspection ResultOfMethodCallIgnored
+        bank.delete();
+        if (!out.renameTo(bank)) return;
+        int mask = edge == null ? 0 : edge.carryMask();
+        prefs().edit().putInt(oecCarryMaskKey(next), mask)
+                .putString(oecCarryVarsKey(next), edge == null ? "" : android.text.TextUtils.join(",", edge.carryVars)).apply();
+    }
+
+    private String oecDiffKey(OeCampaigns.Campaign c) { return "p." + activeProfile() + ".oecDiff." + c.id; }
+
+    private String oecDifficultyStored(OeCampaigns.Campaign c) {
+        String d = prefs().getString(oecDiffKey(c), null);
+        if (d != null) for (String[] x : c.difficulties) if (x[0].equals(d)) return d;
+        return null;
+    }
+
+    private String oecDifficulty(OeCampaigns.Campaign c) {
+        String d = oecDifficultyStored(c);
+        return d != null ? d : c.defaultDifficulty();
+    }
+
+    private void pickOecDifficulty(final OeCampaigns.Campaign c, final Runnable then) {
+        CharSequence[] items = new CharSequence[c.difficulties.size()];
+        for (int i = 0; i < items.length; ++i) items[i] = c.difficulties.get(i)[1];
+        new KitDialog(this)
+                .setTitle(S.t("Sunkumas"))
+                .setItems(items, (d, which) -> {
+                    prefs().edit().putString(oecDiffKey(c), c.difficulties.get(which)[0]).apply();
+                    then.run();
+                })
+                .setNegativeButton(S.t("Atšaukti"), null)
+                .show();
+    }
+
+    /** Why this campaign cannot start (newer schema, missing or too old required mod), or null. */
+    private String oecBlocker(OeCampaigns.Campaign c) {
+        if (c.needsNewer) return S.t("Reikia naujesnio open1161HD");
+        if (c.requiresMods.isEmpty()) return null;
+        java.util.Map<String, ModEntry> byId = installedModsById();
+        for (String[] r : c.requiresMods) {
+            ModEntry m = byId.get(r[0]);
+            if (m == null) return S.f("Reikia modo %s", r[0]);
+            if (!r[1].isEmpty() && OeCampaigns.cmpVersion(m.version == null ? "" : m.version, r[1]) < 0)
+                return S.f("Reikia modo %s", r[0] + " " + r[1] + "+");
+        }
+        return null;
+    }
+
+    /** The user's enabled mods plus the campaign's required ones (and what those require). */
+    private java.util.Set<String> oecModSet(OeCampaigns.Campaign c) {
+        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+        String cur = enabledModsCsv();
+        if (!cur.isEmpty()) set.addAll(java.util.Arrays.asList(cur.split(",")));
+        if (c.requiresMods.isEmpty()) return set;
+        java.util.Map<String, ModEntry> byId = installedModsById();
+        java.util.ArrayDeque<String> todo = new java.util.ArrayDeque<>();
+        for (String[] r : c.requiresMods) todo.add(r[0]);
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        while (!todo.isEmpty()) {
+            String id = todo.poll();
+            if (!seen.add(id)) continue;
+            set.add(id);
+            ModEntry e = byId.get(id);
+            if (e != null) todo.addAll(e.requires);
+        }
+        return set;
+    }
+
+    private String oecModConflict(java.util.Set<String> set) {
+        java.util.Map<String, ModEntry> byId = installedModsById();
+        for (String id : set) {
+            ModEntry e = byId.get(id);
+            if (e != null) for (String x : e.conflicts)
+                if (set.contains(x)) return modName(byId, id) + ": " + S.t("nesuderinamas su") + " " + modName(byId, x);
+        }
+        return null;
+    }
+
+    private Bitmap oecCover(OeCampaigns.Campaign c) {
+        File f = OeCampaigns.bundleFile(c, c.cover);
+        if (f == null || f.length() > OeCampaigns.MAX_COVER) return null;
+        try {
+            return android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath());
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    // Shown once after the final victory (set by consumeOecResult); the engine already played the ending cinematic.
+    private boolean showOecEndingIfPending() {
+        String id = prefs().getString("oecEndingPending", "");
+        if (id.isEmpty()) return false;
+        prefs().edit().remove("oecEndingPending").apply();
+        OeCampaigns.Campaign c = OeCampaigns.find(getExternalFilesDir(null), id);
+        if (c == null || c.endingText.isEmpty()) return false;
+        new KitDialog(this)
+                .setTitle(c.title)
+                .setMessage(c.endingText)
+                .setPositiveButton(S.t("Gerai"), null)
+                .show();
+        return true;
     }
 
     // Which episode contains this mission directory; empty if none does (a
@@ -3111,6 +3339,14 @@ public class SetupActivity extends Activity {
         File direct = new File(new File(getExternalFilesDir(null), "maps"), name);
         if (direct.exists()) return direct;
         for (File m : activeModMaps()) if (m.getName().equals(name)) return m;
+        return findMapIn(new File(getExternalFilesDir(null), "maps"), name, 0);
+    }
+
+    private static File findMapIn(File dir, String name, int depth) {
+        File[] fs = depth < 8 ? dir.listFiles() : null;
+        if (fs == null) return null;
+        for (File f : fs) if (f.isFile() && f.getName().equals(name)) return f;
+        for (File f : fs) if (f.isDirectory()) { File r = findMapIn(f, name, depth + 1); if (r != null) return r; }
         return null;
     }
 
@@ -4051,6 +4287,13 @@ public class SetupActivity extends Activity {
         }
         OeCampaigns.Edge e = c.next(m.id, won ? "victory" : "defeat");
         String next = e == null || e.to.isEmpty() ? "" : c.key(e.to);
+        // the script's campaign.next replaces the edge's target (the edge's carry still applies)
+        if (r.length >= 3 && c.mission(r[2]) != null) next = c.key(r[2]);
+        commitOecCarry(c, next, e);
+        if (!next.isEmpty() && e != null && !e.cinematic.isEmpty()) {
+            prefs().edit().putString(oecEdgeCineKey(next), e.cinematic + (e.cinematicSkippable ? "|1" : "|0")).apply();
+        }
+        if (won && next.isEmpty() && !c.endingText.isEmpty()) prefs().edit().putString("oecEndingPending", c.id).apply();
         if (!next.isEmpty()) {
             java.util.Set<String> reached = new java.util.HashSet<>(prefs().getStringSet(cReachedKey(), new java.util.HashSet<>()));
             reached.add(next);
@@ -4369,8 +4612,10 @@ public class SetupActivity extends Activity {
             if (inMissions) {
                 final String path = campaignDetailEp.missions[campaignSelIdx][1];
                 boolean isDone = getCampaignDone().contains(path);
+                Object[] pcm = path.startsWith(OeCampaigns.PREFIX) ? oecMission(path) : null;
+                boolean blocked = pcm != null && oecBlocker((OeCampaigns.Campaign) pcm[0]) != null;
                 setAction(primaryAction, isDone ? S.t("Pakartoti misiją") : S.t("Pradėti misiją"),
-                        () -> { setCampaignDir(path); launchCampaignMission(path); }, true);
+                        () -> { setCampaignDir(path); launchCampaignMission(path); }, !blocked);
             } else {
                 // .oecampaign import: debug builds only (the editor is not public)
                 if (Kit.gamepadAllowed(this))
@@ -4460,9 +4705,17 @@ public class SetupActivity extends Activity {
         int total = ep.missions.length;
         LinearLayout card = spPanel();
         card.setOrientation(LinearLayout.HORIZONTAL);
-        PortraitView emblem = new PortraitView(this);
-        loadEmblemInto(emblem, episodeEmblem(ep));
-        card.addView(emblem, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f));
+        Bitmap cover = ep.oec != null ? oecCover(ep.oec) : null;
+        if (cover != null) {
+            android.widget.ImageView cv = new android.widget.ImageView(this);
+            cv.setImageBitmap(cover);
+            cv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            card.addView(cv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f));
+        } else {
+            PortraitView emblem = new PortraitView(this);
+            loadEmblemInto(emblem, episodeEmblem(ep));
+            card.addView(emblem, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.42f));
+        }
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
         info.setPadding(dp(8), dp(2), dp(4), dp(2));
@@ -4482,6 +4735,17 @@ public class SetupActivity extends Activity {
             sub.setPadding(0, 0, 0, dp(compact ? 4 : 8));
             info.addView(sub);
         } else info.addView(title);
+        if (ep.oec != null) {
+            String why = oecBlocker(ep.oec);
+            String txt = why != null ? why : ep.oec.description;
+            if (!txt.isEmpty()) {
+                TextView dt = kit.text(txt, why != null ? Kit.ACCENT : Kit.TEXT2, 11);
+                dt.setMaxLines(2);
+                dt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                dt.setPadding(0, 0, 0, dp(4));
+                info.addView(dt);
+            }
+        }
         info.addView(kit.bar(total > 0 ? (float) beaten / total : 0f, Kit.LABEL),
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)));
         TextView pt = kit.text(beaten + " / " + total + " " + S.t("misijų"), Kit.TEXT2, 12);
@@ -4717,8 +4981,10 @@ public class SetupActivity extends Activity {
             loadNativeDescInto(path);
         }
 
-        int sc = isDone ? Kit.LABEL : current ? Kit.ACCENT : Kit.TEXT2;
-        detailStatus.setText(isDone ? "\u2713 " + S.t("Įveikta") : current ? S.t("Dabartinė misija") : S.t("Prieinama"));
+        Object[] bcm = path.startsWith(OeCampaigns.PREFIX) ? oecMission(path) : null;
+        String blocker = bcm != null ? oecBlocker((OeCampaigns.Campaign) bcm[0]) : null;   // why START is off
+        int sc = blocker != null ? Kit.ACCENT : isDone ? Kit.LABEL : current ? Kit.ACCENT : Kit.TEXT2;
+        detailStatus.setText(blocker != null ? blocker : isDone ? "\u2713 " + S.t("Įveikta") : current ? S.t("Dabartinė misija") : S.t("Prieinama"));
         detailStatus.setTextColor(sc);
         detailStatus.setBackground(kit.box(0x00000000, sc));
         bindOecRace(path);
@@ -5676,7 +5942,8 @@ public class SetupActivity extends Activity {
         for (java.util.Map.Entry<String, ?> kv : prefs().getAll().entrySet()) {
             String k = kv.getKey();
             if (!k.startsWith("p.")) continue;
-            if (k.endsWith(".campaignDir") && String.valueOf(kv.getValue()).startsWith(prefix)) ed.putString(k, "");
+            if (k.endsWith(".oecDiff." + c.id)) ed.remove(k);
+            else if (k.endsWith(".campaignDir") && String.valueOf(kv.getValue()).startsWith(prefix)) ed.putString(k, "");
             else if ((k.endsWith(".campaignDone") || k.endsWith(".oecReached")) && kv.getValue() instanceof java.util.Set) {
                 java.util.Set<String> keep = new java.util.HashSet<>();
                 for (Object o : (java.util.Set<?>) kv.getValue()) if (!String.valueOf(o).startsWith(prefix)) keep.add(String.valueOf(o));
@@ -6782,60 +7049,196 @@ public class SetupActivity extends Activity {
         try { return Integer.parseInt(name.substring(i + 1, j).trim()); } catch (Exception e) { return 0; }
     }
 
-    private void populateMapList(LinearLayout container) {
-        container.removeAllViews();
-        // #3.4: hide maps that can't seat the chosen player count (unknown = keep).
-        int want = clampCount(prefs().getInt("playerCount", 2));
-        boolean shown = false;
-        int listed = 0;
-        File[] maps = new File(getExternalFilesDir(null), "maps").listFiles((d, n) -> {
-            String l = n.toLowerCase(Locale.ROOT);
-            return l.endsWith(".scm") || l.endsWith(".scx");
-        });
-        if (maps != null && maps.length > 0) {
-            Arrays.sort(maps);
-            boolean hdr = false;
-            for (File map : maps) {
-                int mx = mapMaxPlayers(map.getName());
-                if (mx > 0 && mx < want) continue;
-                if (!hdr) { container.addView(sectionHeader("— " + S.t("Importuoti") + " —")); hdr = true; }
-                container.addView(mapCard(map));
-                shown = true; ++listed;
-            }
+    // Map browser as in the original: folders first, the open folder drawn expanded, its maps below it.
+    // A virtual tree: imported files (with their real subfolders), one folder per active map-pack mod and
+    // the bundled MPQ groups. The open folder is remembered per list.
+    private static final class MapFolder {
+        final String id, title;
+        final MapFolder parent;
+        final List<MapFolder> subs = new ArrayList<>();
+        final List<File> files = new ArrayList<>();
+        final List<String[]> bundled = new ArrayList<>();
+        MapFolder(String id, String title, MapFolder parent) { this.id = id; this.title = title; this.parent = parent; }
+        MapFolder find(String want) {
+            if (id.equals(want)) return this;
+            for (MapFolder f : subs) { MapFolder r = f.find(want); if (r != null) return r; }
+            return null;
         }
-        // v0.83.033: maps from active map-pack mods (folder maps/ inside the mod).
-        java.util.List<File> modMaps = activeModMaps();
-        if (!modMaps.isEmpty()) {
-            java.util.Collections.sort(modMaps);
-            boolean hdr = false;
-            for (File map : modMaps) {
-                int mx = mapMaxPlayers(map.getName());
-                if (mx > 0 && mx < want) continue;
-                if (!hdr) { container.addView(sectionHeader("— " + S.t("Modų žemėlapiai") + " —")); hdr = true; }
-                container.addView(mapCard(map));
-                shown = true; ++listed;
+    }
+
+    private static boolean isMapFile(String n) {
+        String l = n.toLowerCase(Locale.ROOT);
+        return l.endsWith(".scm") || l.endsWith(".scx");
+    }
+
+    private void addDiskFolder(MapFolder into, File dir, int depth) {
+        File[] fs = dir.listFiles();
+        if (fs == null) return;
+        Arrays.sort(fs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File f : fs) {
+            if (f.isDirectory() && depth < 8) {
+                MapFolder sub = new MapFolder(into.id + "/" + f.getName(), f.getName(), into);
+                addDiskFolder(sub, f, depth + 1);
+                if (mapCount(sub, 0) > 0) into.subs.add(sub);
+            } else if (f.isFile() && isMapFile(f.getName())) into.files.add(f);
+        }
+    }
+
+    private MapFolder buildMapTree() {
+        MapFolder root = new MapFolder("", S.t("Žemėlapiai"), null);
+        MapFolder imp = new MapFolder("imp", S.t("Importuoti"), root);
+        addDiskFolder(imp, new File(getExternalFilesDir(null), "maps"), 0);
+        if (mapCount(imp, 0) > 0) root.subs.add(imp);
+        File[] mods = new File(getExternalFilesDir(null), "mods").listFiles();
+        if (mods != null) {
+            Arrays.sort(mods, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            MapFolder mm = new MapFolder("mod", S.t("Modų žemėlapiai"), root);
+            for (File mod : mods) {
+                if (!mod.isDirectory() || !prefs().getBoolean("mod_" + mod.getName(), false)) continue;
+                MapFolder one = new MapFolder("mod/" + mod.getName(), mod.getName(), mm);
+                addDiskFolder(one, new File(mod, "maps"), 0);
+                if (mapCount(one, 0) > 0) mm.subs.add(one);
             }
+            if (mm.subs.size() == 1) { MapFolder only = mm.subs.get(0); mm.subs.clear(); mm.subs.addAll(only.subs); mm.files.addAll(only.files); }
+            if (mapCount(mm, 0) > 0) root.subs.add(mm);
         }
         boolean cd = new File(getExternalFilesDir(null), "StarCraft.mpq").exists()
                 || new File(getExternalFilesDir(null), "BroodWar.mpq").exists();
         if (cd) {
+            int i = 0;
             for (Episode grp : bundledMapGroups()) {
-                boolean hdr = false;
-                for (String[] m : grp.missions) {
-                    int mx = mapMaxPlayers(m[0]);
-                    if (mx > 0 && mx < want) continue;
-                    if (!hdr) { container.addView(sectionHeader("— " + grp.title + " —")); hdr = true; }
-                    container.addView(bundledMapCard(m[0], m[1]));
-                    shown = true; ++listed;
-                }
+                MapFolder g = new MapFolder("grp/" + (i++), grp.title, root);
+                for (String[] m : grp.missions) g.bundled.add(m);
+                if (!g.bundled.isEmpty()) root.subs.add(g);
             }
         }
-        if (!shown) {
-            container.addView(emptyLabel(S.f("(nėra %d+ žaidėjų žemėlapių — importuokite arba mažinkite žaidėjų skaičių)", want)));
+        return root;
+    }
+
+    // Maps in a folder and below it that seat at least want players (0 = all).
+    private int mapCount(MapFolder f, int want) {
+        int n = 0;
+        for (File m : f.files) { int mx = mapMaxPlayers(m.getName()); if (want <= 0 || mx <= 0 || mx >= want) ++n; }
+        for (String[] m : f.bundled) { int mx = mapMaxPlayers(m[0]); if (want <= 0 || mx <= 0 || mx >= want) ++n; }
+        for (MapFolder s : f.subs) n += mapCount(s, want);
+        return n;
+    }
+
+    private String mapFolderKey(LinearLayout container) { return container == mapListMp ? "mapFolderMp" : "mapFolderSp"; }
+
+    private void populateMapList(LinearLayout container) {
+        container.removeAllViews();
+        // #3.4: hide maps that can't seat the chosen player count (unknown = keep).
+        int want = clampCount(prefs().getInt("playerCount", 2));
+        MapFolder root = buildMapTree();
+        String key = mapFolderKey(container);
+        MapFolder cur = root.find(prefs().getString(key, ""));
+        if (cur == null) cur = root;
+        // the open folder: every level from the root down, the last one drawn open
+        java.util.ArrayList<MapFolder> path = new java.util.ArrayList<>();
+        for (MapFolder f = cur; f != null; f = f.parent) path.add(0, f);
+        for (int i = 0; i < path.size(); ++i) {
+            MapFolder f = path.get(i);
+            boolean open = i == path.size() - 1;
+            container.addView(folderRow(container, f.title, f.id, i, open ? 2 : 1, -1));
         }
+        int depth = path.size();
+        if (cur.parent != null) container.addView(folderRow(container, "[" + S.t("Aukštyn") + "]", cur.parent.id, depth, 3, -1));
+        for (MapFolder sub : cur.subs)
+            container.addView(folderRow(container, "[" + sub.title + "]", sub.id, depth, 0, mapCount(sub, want)));
+        int listed = 0;
+        for (File map : cur.files) {
+            int mx = mapMaxPlayers(map.getName());
+            if (mx > 0 && mx < want) continue;
+            container.addView(mapCard(map));
+            ++listed;
+        }
+        for (String[] m : cur.bundled) {
+            int mx = mapMaxPlayers(m[0]);
+            if (mx > 0 && mx < want) continue;
+            container.addView(bundledMapCard(m[0], m[1]));
+            ++listed;
+        }
+        if (root.subs.isEmpty())
+            container.addView(emptyLabel(S.t("Žemėlapių nėra — importuokite .scm / .scx failus")));
+        else if (listed == 0 && cur.subs.isEmpty())
+            container.addView(emptyLabel(S.f("(nėra %d+ žaidėjų žemėlapių — importuokite arba mažinkite žaidėjų skaičių)", want)));
         TextView cl = container == mapList ? mapCountLabel : container == mapListMp ? mpMapCountLabel : null;
         if (cl != null)
-            cl.setText((S.t("Žemėlapiai") + "  ·  " + listed).toUpperCase(Locale.ROOT));
+            cl.setText((S.t("Žemėlapiai") + "  ·  " + (cur.parent == null ? mapCount(root, want) : mapCount(cur, want))).toUpperCase(Locale.ROOT));
+    }
+
+    // kind: 0 closed subfolder, 1 a level of the open path, 2 the open folder, 3 up one level.
+    private View folderRow(LinearLayout container, String title, String targetId, int indent, int kind, int count) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        int pv = dp(compact ? 6 : 9);
+        row.setPadding(dp(6) + dp(compact ? 10 : 14) * indent, pv, dp(10), pv);
+        View ic = new View(this);
+        ic.setBackground(new FolderGlyph(kind == 2));
+        int is = dp(compact ? 16 : 20);
+        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(is, is);
+        ip.rightMargin = dp(8);
+        row.addView(ic, ip);
+        TextView t = kit.text(title, kind == 2 ? Color.WHITE : kind == 3 ? Kit.TEXT2 : 0xFF9CD86A, compact ? 13 : 15);
+        if (kind == 2) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (count >= 0) {
+            TextView c = kit.text(String.valueOf(count), Kit.TEXT2, compact ? 11 : 12);
+            row.addView(c);
+        }
+        if (kind != 2) {
+            android.util.TypedValue tv = new android.util.TypedValue();
+            if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, tv, true)) row.setBackgroundResource(tv.resourceId);
+            row.setOnClickListener(v -> {
+                prefs().edit().putString(mapFolderKey(container), targetId).apply();
+                populateMapList(container);
+                if (container.getParent() instanceof ScrollView) ((ScrollView) container.getParent()).scrollTo(0, 0);
+            });
+        }
+        return row;
+    }
+
+    // The original map browser's yellow folder: closed, or open with the front flap tilted.
+    private static final class FolderGlyph extends android.graphics.drawable.Drawable {
+        private final boolean open;
+        private final android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        FolderGlyph(boolean open) { this.open = open; }
+        @Override public void draw(android.graphics.Canvas c) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width(), h = b.height(), x = b.left, y = b.top;
+            android.graphics.Path back = new android.graphics.Path();
+            back.moveTo(x, y + h * 0.2f);
+            back.lineTo(x + w * 0.38f, y + h * 0.2f);
+            back.lineTo(x + w * 0.48f, y + h * 0.32f);
+            back.lineTo(x + w, y + h * 0.32f);
+            back.lineTo(x + w, y + h * 0.88f);
+            back.lineTo(x, y + h * 0.88f);
+            back.close();
+            p.setColor(0xFFB8860B);
+            c.drawPath(back, p);
+            android.graphics.Path front = new android.graphics.Path();
+            if (open) {
+                front.moveTo(x + w * 0.16f, y + h * 0.46f);
+                front.lineTo(x + w, y + h * 0.46f);
+                front.lineTo(x + w * 0.84f, y + h * 0.88f);
+                front.lineTo(x, y + h * 0.88f);
+            } else {
+                front.moveTo(x, y + h * 0.4f);
+                front.lineTo(x + w, y + h * 0.4f);
+                front.lineTo(x + w, y + h * 0.88f);
+                front.lineTo(x, y + h * 0.88f);
+            }
+            front.close();
+            p.setColor(0xFFF2C94C);
+            c.drawPath(front, p);
+        }
+        @Override public void setAlpha(int a) { p.setAlpha(a); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
     }
 
     private View mapCard(File map) {

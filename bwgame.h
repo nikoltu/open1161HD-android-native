@@ -8,6 +8,7 @@
 #include "bwenums.h"
 #include "korean.h"
 #include "oescript.h"
+#include "campaign_ctx.h"
 #include "eud.h"
 
 #include <algorithm>
@@ -277,6 +278,9 @@ struct game_state {
 		// bit13 + bits16-19: the local player's slot, which 1.16.1 copies to 0x57F1B0 at game start
 		// (0x49CC40). Single player only: LAN peers differ, so it stays -1 (plain memory) there.
 		int eud_local_player = -1;
+		// bit15: the eudplib runtime (EUD maps only): triggers run from the emulated 1.16.1 trigger lists,
+		// so a map can relink, rewrite and add trigger nodes; "current player" takes any EPD value.
+		bool eud_runtime = false;
 	} qol;
 
 	size_t map_tile_width;
@@ -343,6 +347,18 @@ struct game_state {
 	a_map<uint32_t, uint32_t> eud_dat_orig;
 	// The map has EUD/EPD Deaths or Set Deaths (savegames then carry the .dat journal).
 	bool eud_triggers = false;
+	// eudplib runtime (qol.eud_runtime): raw TRIG records (game_st.triggers order), the node -> trigger
+	// index of every per-player copy (players in order, node k at eud::trig_heap_base + k * 2408), and the
+	// raw MRGN string ids (the location table is plain memory to a map that stores trigger nodes in it).
+	a_vector<uint8_t> trig_raw;
+	// EUD / EPD Deaths or Set Deaths with any EPD player, negative ones included (eud_triggers misses those).
+	bool eud_any = false;
+	a_vector<uint32_t> eud_node_trig;
+	std::array<uint32_t, 8> eud_list_first{};
+	std::array<uint32_t, 8> eud_list_count{};
+	a_vector<uint16_t> location_string_ids;
+	// Harness only (umsscan --eud-runtime-parts): 1 = unsigned current player, 2 = trigger lists in memory.
+	int eud_runtime_parts = 3;
 
 	std::array<unit_type_array<bool>, 12> unit_type_allowed;
 	std::array<type_indexed_array<int, UpgradeTypes>, 12> max_upgrade_levels;
@@ -489,10 +505,15 @@ struct state_base_copyable {
 	// onto freshly loaded types by savegame load), and the trigger "current player" override.
 	a_map<uint32_t, uint32_t> eud_dat_journal;
 	int trigger_cp = -1;
+	bool trigger_cp_live = false;   // eudplib runtime: inside the trigger loop every trigger_cp value is an EPD
 	// Copy of game_st.str_section once an EUD write changes it (dynamic map text).
 	a_vector<uint8_t> eud_str;
 	// Moves of the STR pointer (0x5993D4) away from the section start (eudplib reads it destructively).
 	uint32_t eud_str_delta = 0;
+	// eudplib runtime: the first access SC:R would refuse (eud::scr_rejects) stops the map's triggers.
+	bool eud_rejected = false;
+	bool eud_reject_done = false;
+	uint32_t eud_reject_addr = 0;
 	// Requirement tables and their five offset indexes once an EUD write touches them
 	// (permission checks then run the 1.16.1 interpreters); empty = the engine's own rules.
 	a_vector<uint8_t> eud_req;
@@ -532,18 +553,31 @@ struct state_base_copyable {
 		// the goal list stays byte-identical to the pre-S3 one.
 		xy town;
 	};
+	// 0x447980 request heap entry (0x68FEE8 + 0x18 + i*8): kind 1 = unit for a region guard
+	// list (region = record index). Kinds 2..8 (town unit, build, tech, ...) are not modelled.
+	struct ai_request {
+		uint8_t pri;
+		uint8_t kind;
+		uint16_t unit;
+		uint16_t region;
+	};
+	// 0x436320 goal table entry (town +0x3C, 100 entries of 4 bytes, the first empty one ends the table):
+	// byte0 = count << 3 | kind << 1 | global (player_need), byte1 = priority, word = unit type.
+	struct ai_town_goal {
+		uint8_t count;
+		uint8_t pri;
+		uint8_t global;
+		uint8_t cls;   // byte0 bits 1-2: 0 unit, 1 upgrade (count = level, id = upgrade), 2 tech (id = tech)
+		uint16_t id;
+		xy town;       // the town that raised it (start location in melee)
+	};
 	struct ai_thread_t {
 		bool active;
 		uint32_t pc;
 		int wait_until_frame;
 		uint32_t return_pc; // one-deep call/return stack (aiscript 'call')
-		// open1161HD S2b: a wait_build/wait_buildstart/wait_train gate blocks the
-		// thread until the AI owns a required unit. Campaign scripts sometimes wait
-		// on things our production manager never makes (Starport/Factory add-ons like
-		// Control Tower / Machine Shop -- measured terran08 Ter8 stuck forever at
-		// wait_build building=115 Control Tower). Track how long a thread has been
-		// parked on the SAME wait so it can give up and let the rest of the script
-		// (its attack loop) run, instead of freezing the whole AI. 0 = not blocked.
+		// The wait a thread is parked on (wait_build, wait_buildstart, wait_train, wait_force) and since when;
+		// 1.16.1 waits without a limit (0x45B8AB), this only feeds the DIAG aiscript_stall detector. 0 = not blocked.
 		uint32_t block_pc;
 		int block_since;
 		// open1161HD S3: this thread's town. `loc` = the RunAIScriptAtLocation
@@ -559,6 +593,9 @@ struct state_base_copyable {
 		bool bw;
 		// The location a trigger started the script at (1.16.1 thread +0x14); empty otherwise.
 		rect area = {};
+		// Thread flags +0x30: bit 0x2 killable (0x62), bit 0x4 killed by kill_thread (0x61) when it next runs (0x45CBF5).
+		bool killable = false;
+		bool kill = false;
 	};
 	// How many script threads one player may have. Was 8: Brood War Terran 1 starts 12
 	// for one player in its first two triggers (campaign script + 11 bunkers).
@@ -569,6 +606,7 @@ struct state_base_copyable {
 		xy town_pos;
 		static_vector<ai_thread_t, ai_max_threads> threads; // [0] = main; multirun spawns more
 		static_vector<ai_build_goal, 48> build_goals;
+		static_vector<ai_town_goal, 100> town_goals;
 		static_vector<ai_build_goal, 24> attack_group;
 		static_vector<ai_build_goal, 16> upgrade_goals; // unit_id = upgrade id, count = level
 		static_vector<int, 16> tech_goals;
@@ -647,8 +685,100 @@ struct state_base_copyable {
 		unit_id transport_ship;         // the dropship in use (null = none/dead)
 		xy transport_target;            // wave destination
 		int transport_since = -100000;  // frame the op/phase (re)started (timeout)
+		// 1.16.1 AI region byte 0x69010A (default_min, 0x45C0DB): default region defence value.
+		uint8_t region_default = 0;
+		// 0x69010C: elapsed SECONDS (0x58D6F8) a computer building was last attacked (0x43F34F).
+		uint32_t last_attacked_frame = 0;
+		// 0x69010B counter and flags bit 0x40 (0x43FA7B-0x43FA98): bit 0x40 is set by the
+		// defence production request (0x43F292); the counter has no writer yet.
+		uint8_t region_counter = 0;
+		bool region_busy = false;
+		// 0x447980 heap (capacity 0x3f, max-heap on pri) and the defensebuild_* types (BW keeps
+		// four lists of up to 20 entries; one distinct-type list here).
+		static_vector<ai_request, 63> requests;
+		static_vector<int, 16> defense_build;
+		// 1.16.1 attack state: wanted list (0x690118, unit type + 1 per entry), staging region + 1
+		// (0x690106), frame it was chosen (0x690110), suicide cooldown (0x690114), no-target
+		// cooldown (0x690116), set_attacks budget (0x6900fb), target_expansion flag (0x800). attack_frame is in elapsed SECONDS.
+		static_vector<uint16_t, 63> attack_wanted;
+		uint16_t attack_region = 0;
+		uint32_t attack_frame = 0;
+		uint8_t attack_cooldown = 0;
+		uint8_t attack_no_target = 0;
+		bool default_build_off = false; // 0x690100 bit 4 (defaultbuild_off 0x45C0F6, default_build 0x45C111)
+		rect gencmd_area = {}; // +0x2C0: set_gencmd 0x446B10, the make_patrol destination
+		bool transports_off = false; // 0x690100 bit 0x08 (transports_off 0x45BCEE, check_transports 0x45BD09), read by 0x43FAC6
+		bool farms_notiming = false; // 0x690100 bit 0x10 (farms_notiming 0x45BD24, farms_timing 0x45BD3F)
+		bool creep_flag = false; // 0x690100 bit 0x80 (creep 0x446D40: 4 sets it), read by the colony site rules 0x4462C8 / 0x4467C1
+		// 0x448890 / 0x447D00: the budget a request is checked against (0x4487B0), refilled every turn and
+		// lowered as requests are served; place_fail = 0x6900F9, a failed placement blocks building requests for a turn.
+		int32_t budget_min = 0, budget_gas = 0, budget_sup = 0;
+		uint8_t place_fail = 0;
+		uint16_t train_hint = 0; // 0x690108: unit type + 1 a train / do_morph / wait_force script wants made (0x45B96C), taken by 0x433890
+		bool main_ran = false; // 0x448920 has run for this player: 0x436320 may now turn goals into production
+		uint8_t attack_budget = 0;
+		bool target_expansion = false;
 	};
 	std::array<ai_player_t, 8> ai_players;
+	// Town slot tags: the creator's control block slot (+0x09 state, +0x18 pointer) for a unit
+	// being trained for a region request. Keyed by unit ref (index + generation) and queue slot.
+	struct ai_slot_tag {
+		uint16_t unit;
+		uint8_t slot;
+		uint8_t state; // 1 = region guard request
+		uint16_t region;
+		uint16_t type; // requested unit type: a cancelled train must not tag the next unit
+	};
+	a_vector<ai_slot_tag> ai_slots;
+
+	// 1.16.1 AI region records: one 0x34-byte record per
+	// pathing region per player (array 0x69A604). Index == path region id. Unit references
+	// are unit index + 1 (0 = none), never pointers.
+	struct ai_region_pod {
+		uint16_t id;
+		uint16_t partner;       // +0x02 destination region (states 7, 8, 9)
+		uint8_t player;
+		uint8_t state;          // +0x05, 0..9
+		uint8_t timer06;        // +0x06 per-state constant
+		uint8_t countdown;      // +0x07, decremented per tick
+		uint8_t flags;          // +0x08: 1 guarded, 4 per-tick, 0x20 attacked, 0x40 pinned
+		uint8_t retry;          // +0x09
+		uint16_t w0a;           // +0x0A
+		uint16_t def_ground;    // +0x0C
+		uint16_t def_air;       // +0x0E
+		uint16_t str_a, str_b;  // +0x10, +0x12 strength present
+		uint16_t tot_a, tot_b;  // +0x14, +0x16 strength assigned
+		uint16_t enemy_air_str; // +0x18
+		uint16_t enemy_gnd_str; // +0x1A
+		uint16_t enemy_ground;  // +0x1C
+		uint16_t enemy_air;     // +0x20
+		uint16_t unit24;        // +0x24
+		uint16_t list28;        // +0x28
+	};
+	struct ai_region_t : ai_region_pod {
+		a_vector<uint16_t> guards; // +0x30 guard units (unit index + 1)
+	};
+	std::array<a_vector<ai_region_t>, 8> ai_regions;
+	// Round-robin cursors of the per-frame driver 0x43FD80 ([0x6957D8] player, [0x6957D4] region).
+	uint32_t ai_region_cursor_player = 0;
+	uint32_t ai_region_cursor_region = 0;
+	bool ai_alert_carrier = false; // [0x6957D0], reset per frame (0x4ED000), not saved
+	// Reachability rows (0x69A628 + p*0x9C4, value 2 = reachable), their fill frame (0x69F448)
+	// and source region (0x6957B0): the cache 0x437E70 reads. [0x59CC94] spaces 0x43F990.
+	std::array<a_vector<uint8_t>, 8> ai_reach;
+	std::array<uint32_t, 8> ai_reach_frame = {};
+	std::array<uint32_t, 8> ai_reach_src = {};
+	uint32_t ai_main_countdown = 0x3c;
+	uint32_t ai_main_player = 0; // [0x68FEE4]
+	// Base location table 0x692688 (48 byte records in 1.16.1, built once at map start by 0x446350).
+	struct ai_base_t {
+		int16_t x, y;
+		uint8_t minerals, geysers, f6, f7; // +4, +5, +6 start location, +7 occupied start location
+		uint32_t min_sum, gas_sum;
+	};
+	bool ai_bases_ready = false;
+	uint32_t ai_base_count = 0;
+	a_vector<ai_base_t> ai_bases;
 
 	oescript::runtime oes;
 
@@ -786,6 +916,8 @@ struct state_functions {
 	virtual void on_trigger_display_text(int owner, const a_string& text) {}
 	virtual void on_trigger_play_wav(int owner, const a_string& filename) {}
 	virtual void on_trigger_center_view(int owner, xy pos) {}
+	// OEScript API 4 presentation (0 cinematic, 1 music, 2 camera pan, 3 camera follow): local only, never reaches the sim
+	virtual void on_oes_present(int kind, const a_string& text, int a, int b) {}
 	virtual void on_trigger_minimap_ping(int owner, xy pos) {}
 	virtual void on_trigger_portrait(int owner, int unit_id, int duration_ms) {}
 	virtual void on_trigger_pause(int owner, bool pause) {}
@@ -3089,7 +3221,7 @@ struct state_functions {
 		return false;
 	}
 
-	bool can_place_building(const unit_t* u, int owner, const unit_type_t* unit_type, xy pos, bool check_undetected_units, bool check_invisible_tiles) const {
+	bool can_place_building(const unit_t* u, int owner, const unit_type_t* unit_type, xy pos, bool check_undetected_units, bool check_invisible_tiles, bool check_reachable = true) const {
 		xy_t<size_t> tile_pos;
 		tile_pos.x = (pos.x - unit_type->placement_size.x / 2) / 32u;
 		tile_pos.y = (pos.y - unit_type->placement_size.y / 2) / 32u;
@@ -3100,9 +3232,11 @@ struct state_functions {
 		if (tile_pos.y >= game_st.map_tile_height) return false;
 		if (tile_pos.x + tile_size.x > game_st.map_tile_width) return false;
 		if (tile_pos.y + tile_size.y > game_st.map_tile_height) return false;
-		if (u && !u_flying(u) && !u_grounded_building(u) && !is_reachable(u, xy(int(tile_pos.x * 32), int(tile_pos.y * 32)))) return false;
+		if (check_reachable && u && !u_flying(u) && !u_grounded_building(u) && !is_reachable(u, xy(int(tile_pos.x * 32), int(tile_pos.y * 32)))) return false;
 
-		int visibility_mask = 1 << owner;
+		// 0x473010 / 0x473150 / 0x473A10: only a human player (type 2) is held to its own vision; a computer player tests
+		// every tile as seen (the creep rule applies under fog, an unexplored tile is no obstacle).
+		int visibility_mask = st.players.at(owner).controller == player_t::controller_occupied ? 1 << owner : 0;
 
 		if (unit_is_refinery(unit_type)) {
 			xy gas_placement_size = get_unit_type(UnitTypes::Resource_Vespene_Geyser)->placement_size;
@@ -3132,7 +3266,7 @@ struct state_functions {
 				for (size_t x = tile_pos.x; x != tile_pos.x + tile_size.x; ++x) {
 					auto& tile = st.tiles[y * game_st.map_tile_width + x];
 					if (tile.explored & visibility_mask) return false;
-					if (check_invisible_tiles || is_nydus_exit || ~tile.visible & visibility_mask) {
+					if (check_invisible_tiles || is_nydus_exit || !visibility_mask || ~tile.visible & visibility_mask) {
 						if (~tile.flags & tile_t::flag_has_creep) return false;
 					}
 				}
@@ -3282,6 +3416,79 @@ struct state_functions {
 			for (int k = 0; k != 3; ++k) u->hero_attr[k] = r.attr[k];
 			set_unit_hp(u, unit_max_hp(u));
 		}
+	}
+	// what a mission hands the next one, taken from `player` (the human) at its end.
+	campaign_ctx_t collect_campaign_ctx(int player, uint32_t mask) const {
+		campaign_ctx_t c;
+		c.has_carry = true;
+		c.mask = mask;
+		c.player = player;
+		c.minerals = st.current_minerals[player];
+		c.gas = st.current_gas[player];
+		for (size_t i = 0; i != c.upgrades.size(); ++i) c.upgrades[i] = (uint8_t)std::max(0, st.upgrade_levels[player][(UpgradeTypes)i]);
+		for (size_t i = 0; i != c.tech.size(); ++i) c.tech[i] = st.tech_researched[player][(TechTypes)i] ? 1 : 0;
+		if (!game_st.ext_heroes.empty()) for (const unit_t* u : ptr(st.player_units[player])) {
+			if (u->hero < 0 || (size_t)u->hero >= game_st.ext_heroes.size() || unit_dying(u)) continue;
+			campaign_ctx_t::hero_t h;
+			h.id = game_st.ext_heroes[(size_t)u->hero].id;
+			h.level = u->hero_level; h.xp = u->hero_xp; h.points = u->hero_points;
+			for (int k = 0; k != 3; ++k) h.attr[(size_t)k] = u->hero_attr[k];
+			auto s = ext_ability_slots(u);
+			for (size_t i = 0; i != s.size(); ++i) if (s[i].hero && u->ab_rank[i] > 0) h.abilities.emplace_back(game_st.ext_abilities[(size_t)s[i].ability].id, (int32_t)u->ab_rank[i]);
+			c.heroes.push_back(std::move(h));
+		}
+		return c;
+	}
+	// Frame 0, before the first step: resources replace the map's, upgrades / tech are max(map, carried), heroes appear at
+	// the player's start location, persist values reach the script. The lcg is left as it was, so the order against other
+	// start-up work (lobby AI) cannot matter.
+	void apply_campaign_ctx(const campaign_ctx_t& c) {
+		if (c.has_difficulty) st.oes.difficulty = c.difficulty;
+		if (!c.has_carry) return;
+		const int p = c.player;
+		if (p < 0 || p >= 12) return;
+		if (c.mask & campaign_ctx_t::mask_resources) { st.current_minerals[p] = std::max(0, c.minerals); st.current_gas[p] = std::max(0, c.gas); }
+		if (c.mask & campaign_ctx_t::mask_upgrades) {
+			for (size_t i = 0; i != c.upgrades.size(); ++i) {
+				int top = game_st.max_upgrade_levels[p][(UpgradeTypes)i];
+				int lv = std::min((int)c.upgrades[i], top);
+				if (st.upgrade_levels[p][(UpgradeTypes)i] < lv) st.upgrade_levels[p][(UpgradeTypes)i] = lv;
+			}
+			for (size_t i = 0; i != c.tech.size(); ++i) if (c.tech[i]) st.tech_researched[p][(TechTypes)i] = true;
+		}
+		if (c.mask & campaign_ctx_t::mask_heroes) {
+			const uint32_t rand_before = st.lcg_rand_state;
+			for (auto& h : c.heroes) {
+				int idx = -1;
+				for (size_t k = 0; k != game_st.ext_heroes.size(); ++k) if (game_st.ext_heroes[k].id == h.id) { idx = (int)k; break; }
+				if (idx < 0) continue;
+				const ext_hero_def& d = game_st.ext_heroes[(size_t)idx];
+				xy pos = game_st.start_locations[(size_t)p];
+				if (pos == xy()) continue;
+				unit_t* u = trigger_create_unit(get_unit_type((UnitTypes)d.unit), pos, p);
+				if (!u || u->hero != idx) continue;
+				u->hero_level = std::max(1, std::min(h.level, d.max_level));
+				u->hero_xp = std::max(0, h.xp);
+				u->hero_points = std::max(0, h.points);
+				for (int k = 0; k != 3; ++k) u->hero_attr[k] = h.attr[(size_t)k];
+				// learned ranks follow the ability id; a rank this map cannot hold goes back as a skill point
+				auto s = ext_ability_slots(u);
+				for (auto& ca : h.abilities) {
+					int want = std::max(0, ca.second), got = 0;
+					for (size_t i = 0; i != s.size(); ++i) {
+						const ext_ability_def& a = game_st.ext_abilities[(size_t)s[i].ability];
+						if (!s[i].hero || a.id != ca.first) continue;
+						got = std::min(want, a.ranks);
+						u->ab_rank[i] = (uint8_t)std::max<int>(u->ab_rank[i], got);
+						break;
+					}
+					u->hero_points += want - got;
+				}
+				set_unit_hp(u, unit_max_hp(u));
+			}
+			st.lcg_rand_state = rand_before;
+		}
+		if (c.mask & campaign_ctx_t::mask_vars) for (auto& v : c.vars) st.oes.persist_in[v.first] = v.second;
 	}
 	// A unique hero: one per player, counting the living one, one in training and one waiting to respawn.
 	bool ext_hero_unique_taken(int owner, int type) const {
@@ -3520,10 +3727,10 @@ struct state_functions {
 		return true;
 	}
 
-	void kill_unit(unit_t* u) {
+	void kill_unit(unit_t* u, bool count_death = true) {
 		// Death accounting for triggers (Deaths condition / Set Deaths action).
 		// Counted once here — every death path funnels through kill_unit.
-		if (!ut_turret(u) && !unit_dying(u) && u->owner < 12) {
+		if (count_death && !ut_turret(u) && !unit_dying(u) && u->owner < 12) {
 			++st.unit_deaths[u->owner][u->unit_type->id];
 			if (st.oes.active && !st.oes.ended && game_st.oescript.wants_kills) st.oes.kills.push_back({(int)u->owner, (int)u->unit_type->id});
 			if (u->hero >= 0) ext_hero_died(u);
@@ -3533,6 +3740,7 @@ struct state_functions {
 			remove_queued_order(u, &u->order_queue.front());
 		}
 		set_unit_order(u, get_order_type(Orders::Die), u->order_target.pos);
+		ai_region_unit_removed(u); // 0x4757B1
 		on_kill_unit(u);
 	}
 
@@ -7334,6 +7542,7 @@ struct state_functions {
 				} else {
 					finish_building_unit(u);
 					complete_unit(u);
+					ai_region_unit_created(u, u);
 					if (unit_is(u, UnitTypes::Zerg_Egg) && u->connected_unit) rally_unit(u, u->connected_unit);
 				}
 			}
@@ -7364,6 +7573,7 @@ struct state_functions {
 		set_construction_graphic(u, false);
 		finish_building_unit(u);
 		complete_unit(u);
+		ai_region_unit_created(u, u);
 		xy pos = u->sprite->position;
 		if (!ut_two_units_in_one_egg(u) && u->previous_unit_type != get_unit_type(UnitTypes::Zerg_Cocoon)) {
 			if (u->unit_type->unknown1 == 0xc1) pos.y -= 7;
@@ -8597,6 +8807,7 @@ struct state_functions {
 					set_unit_heading(n, direction_from_index(8 * index));
 				}
 				show_unit(n);
+				ai_region_unit_created(n, u);
 			}
 			u->energy -= fp8::integer(tech->energy_cost);
 			play_sound(618, u->order_target.unit);
@@ -8616,7 +8827,7 @@ struct state_functions {
 		// player owns none of them here anyway). Throttled to ~15 frames like
 		// rescue_passive; a computer's units cannot grab it by proximity (they must
 		// attack it, which takes the revolt path below).
-		if (u->main_order_timer == 0 && !unit_is_critter(u->unit_type)
+		if (u->main_order_timer == 0 && u->map_placed && !unit_is_critter(u->unit_type)
 		    && !unit_is_mineral_field(u) && !unit_is(u, UnitTypes::Resource_Vespene_Geyser)) {
 			u->main_order_timer = 15;
 			for (unit_t* n : find_units_noexpand(square_at(u->sprite->position, 64))) {
@@ -8682,7 +8893,10 @@ struct state_functions {
 		}
 
 		if (unit_is_disabled(u) || (!u_can_move(u) && u_cannot_attack(u))) {
-			if (u->main_order_timer == 0) u->main_order_timer = 15;
+			if (u->main_order_timer == 0) {
+				u->main_order_timer = 15;
+				ai_region_alert_disabled(u); // 0x43FF00
+			}
 			if (unit_is_disabled(u)) return;
 		}
 
@@ -8803,6 +9017,9 @@ struct state_functions {
 			return;
 		}
 		u->order_process_timer = 8;
+		ai_region_alert_periodic(u); // 0x43FF90
+		if (ai_town_unit(u)) ai_unit_tick(u);
+		else if (ut_worker(u)) ai_worker_tick(u);
 		switch (u->order_type->id) {
 		case Orders::Stop:
 			order_Stop(u);
@@ -9325,6 +9542,7 @@ struct state_functions {
 			if (build_unit) {
 				if (resume_building_unit(build_unit, true)) {
 					if (u_completed(build_unit)) {
+						ai_region_unit_created(build_unit, u);
 						if (unit_is(build_unit, UnitTypes::Terran_Nuclear_Missile)) hide_unit(build_unit);
 						else rally_unit(build_unit, u);
 						if (!u->build_queue.empty()) u->build_queue.erase(u->build_queue.begin());
@@ -13981,7 +14199,8 @@ struct state_functions {
 		}
 		uint32_t removed_flags = old_flags & ~new_flags;
 		u->detected_flags = new_flags;
-		for (size_t i = 0; removed_flags; ++i) {
+		// EUD-written shared vision / parasite bits can reach past player 11; there is no list to walk for them.
+		for (size_t i = 0; removed_flags && i != 12; ++i) {
 			if (removed_flags & (1 << i)) {
 				removed_flags &= ~(1 << i);
 				for (unit_t* nu : ptr(st.player_units.at(i))) {
@@ -14025,15 +14244,23 @@ struct state_functions {
 				u->sprite = nullptr;
 			}
 		}
-		if (u_status_flag(u, (unit_t::status_flags_t)0x4000)) {
-			error("update_dead_unit: fixme some creep stuff?");
+		// 1.16.1 0x4EB618: creep could not recede (list full): retry every 3rd frame, keep the unit until it does
+		bool hold = false;
+		if (u_status_flag(u, unit_t::status_flag_4000)) {
+			if (st.creep_life.check_dead_unit_timer) {
+				--st.creep_life.check_dead_unit_timer;
+				hold = true;
+			} else {
+				st.creep_life.check_dead_unit_timer = 3;
+				if (!remove_creep_provider(u)) hold = true;
+			}
 		}
 		if (u->sprite) {
 			if (update_tiles && st.players[u->owner].controller == player_t::controller_occupied) {
 				reveal_sight_at(u->sprite->position, 1, st.shared_vision[u->owner], u_flying(u));
 			}
 			update_unit_sprite(u);
-		} else {
+		} else if (!hold) {
 			while (!u->order_queue.empty()) {
 				remove_queued_order(u, &u->order_queue.front());
 			}
@@ -14094,6 +14321,7 @@ struct state_functions {
 	}
 
 	void update_units() {
+		st.ai_alert_carrier = false;
 		--st.order_timer_counter;
 		if (!st.order_timer_counter) {
 			st.order_timer_counter = 150;
@@ -14274,6 +14502,7 @@ struct state_functions {
 	void player_left(int owner) {
 		auto& p = st.players.at(owner);
 		st.running_triggers[owner].clear();
+		eud_trigmem_clear_list(owner);
 		if (p.victory_state) return;
 		p.victory_state = 2;
 		on_victory_state(owner, 2);
@@ -14283,6 +14512,7 @@ struct state_functions {
 	void player_dropped(int owner) {
 		auto& p = st.players.at(owner);
 		st.running_triggers[owner].clear();
+		eud_trigmem_clear_list(owner);
 		if (p.victory_state) return;
 		p.victory_state = 1;
 		on_victory_state(owner, 1);
@@ -14359,8 +14589,19 @@ struct state_functions {
 		st.trigger_timer = 30;
 
 		if (st.dbg_skip_triggers) return;   // harness UMS-desync probe (never set in gated paths)
+		if (st.eud_rejected) return;
 
 		execute_trigger_struct ets;
+
+		st.trigger_cp_live = eud_cp_any();
+		if (eud_trigmem()) {
+			bool any = eud_run_trigger_lists(ets);
+			st.trigger_cp = -1;
+			st.trigger_cp_live = false;
+			if (any) apply_victory_states(ets);
+			eud_reject_finish();
+			return;
+		}
 
 		bool any_triggers_executed = false;
 		for (int i : active_players()) {
@@ -14412,7 +14653,9 @@ struct state_functions {
 		}
 
 		st.trigger_cp = -1;
+		st.trigger_cp_live = false;
 		if (any_triggers_executed) apply_victory_states(ets);
+		eud_reject_finish();
 	}
 
 	template<typename ets_T>
@@ -14451,6 +14694,7 @@ struct state_functions {
 				}
 				if (s && s != 4) {
 					st.running_triggers[i].clear();
+					eud_trigmem_clear_list(i);
 				}
 			}
 		}
@@ -14555,6 +14799,11 @@ struct state_functions {
 	}
 	void oes_text(int p, const a_string& s) { on_trigger_display_text(p, s); }
 	void oes_sound(int p, const a_string& s) { on_trigger_play_wav(p, s); }
+	void oes_present(int kind, const a_string& text, int a, int b) {
+		if (oes_tracing()) oes_log(st.oes.frame, kind == 0 ? "cinematic " + text : kind == 1 ? "music " + text + (a ? " loop" : "")
+			: kind == 2 ? "camera pan " + oescript::num(a) + " " + oescript::num(b) : "camera follow " + oes_type_text(a));
+		on_oes_present(kind, text, a, b);
+	}
 	void oes_camera(int p, int at) { on_trigger_center_view(p, trigger_location_center(at + 1)); }
 	int oes_random() { return lcg_rand(60); }
 	void oes_units_in(int at, a_vector<oescript::entered_unit>& out) {
@@ -15221,6 +15470,7 @@ struct state_functions {
 	void on_unit_damage(unit_t* u, unit_t* source_unit, bool reveal_source) {
 		if (!source_unit || source_unit->owner == u->owner) return;
 		u->last_attacking_player = source_unit->owner;
+		if (u->owner < 8) ai_region_unit_attacked(u, source_unit, true, false); // 0x479637
 		if (reveal_source && !unit_target_is_undetected(u, source_unit) && u->owner < 8) {
 			reveal_sight_at(source_unit->sprite->position, 1, 1 << u->owner, u_flying(source_unit));
 		}
@@ -15445,7 +15695,10 @@ struct state_functions {
 			}
 		}
 		bool damages_allies = !is_air_splash && b->weapon_type->hit_type != weapon_type_t::hit_type_enemy_splash;
-		for (unit_t* target : find_units(bb)) {
+		// collected first: damage can make a computer cancel a morphing building, which edits the unit finder
+		a_vector<unit_t*> in_area;
+		for (unit_t* target : find_units(bb)) in_area.push_back(target);
+		for (unit_t* target : in_area) {
 			if (target == b->bullet_owner_unit && b->weapon_type->id != WeaponTypes::Psionic_Storm) continue;
 			if (!damages_allies && target->owner == b->owner && target != b->bullet_target) continue;
 			if (!weapon_can_target_unit(b->weapon_type, target)) continue;
@@ -15625,6 +15878,7 @@ struct state_functions {
 					finish_building_unit(broodling);
 					complete_unit(broodling);
 					set_remove_timer(broodling);
+					ai_region_unit_created(broodling, source_unit);
 				} else display_last_error_for_player(source_unit->owner);
 			};
 			spawn(target->sprite->position - xy(2, 2));
@@ -15847,10 +16101,14 @@ struct state_functions {
 			if (b->bullet_target && !unit_dying(b->bullet_target)) {
 				play_sound(921, b->bullet_target);
 				parasite_unit(b->bullet_target, b->owner);
+				if (b->bullet_owner_unit) ai_region_unit_attacked(b->bullet_target, b->bullet_owner_unit, false, false); // 0x48B9BA
 			}
 			break;
 		case weapon_type_t::hit_type_broodlings:
-			if (b->bullet_target && b->bullet_owner_unit && !unit_dying(b->bullet_target)) spawn_broodlings(b->bullet_target, b->bullet_owner_unit);
+			if (b->bullet_target && b->bullet_owner_unit && !unit_dying(b->bullet_target)) {
+				ai_region_unit_attacked(b->bullet_target, b->bullet_owner_unit, true, false); // 0x48B9F4
+				spawn_broodlings(b->bullet_target, b->bullet_owner_unit);
+			}
 			break;
 		case weapon_type_t::hit_type_emp_shockwave:
 			emp_shockwave(b->sprite->position, b->bullet_owner_unit);
@@ -18017,6 +18275,7 @@ struct state_functions {
 		u->last_event_color = 0;
 		u->rank_increase = 0;
 		u->kill_count = 0;
+		u->map_placed = false;
 		u->hero = game_st.ext_heroes.empty() ? -1 : ext_hero_of_type((int)unit_type->id);
 		u->hero_level = u->hero >= 0 ? 1 : 0;
 		u->hero_xp = 0;
@@ -18126,6 +18385,7 @@ struct state_functions {
 		if (!u) return nullptr;
 		if (u_grounded_building(u)) bw_insert_list(st.visible_units, *u);
 		else bw_insert_list(st.hidden_units, *u);
+		ai_region_register_unit(u);
 
 		if (unit_type->behaves_as < UnitTypes::Terran_Command_Center && unit_type->turret_unit_type) {
 			unit_t* su = get_new(unit_type->turret_unit_type);
@@ -21070,7 +21330,236 @@ struct state_functions {
 	uint32_t eud_store_get(uint32_t addr) const {
 		auto i = st.eud_deaths.find((addr - eud::deaths_base) / 4u);
 		if (i != st.eud_deaths.end()) return (uint32_t)i->second;
-		return addr == 0x0057F1B0u && st.game->qol.eud_local_player >= 0 ? (uint32_t)st.game->qol.eud_local_player : 0u;
+		if (addr == 0x0057F1B0u && st.game->qol.eud_local_player >= 0) return (uint32_t)st.game->qol.eud_local_player;
+		return eud_trigmem() ? eud_trigmem_base(addr) : 0u;
+	}
+
+	struct execute_trigger_struct {
+		std::array<int, 12> victory_state{};
+	};
+
+	// ---- eudplib runtime: the 1.16.1 trigger lists as memory (qol.eud_runtime) -----------------
+	uint32_t eud_str_base() const {
+		return eud_trigmem() ? eud::str_base_scr : eud::str_base;
+	}
+	bool eud_trigmem() const {
+		return st.game->qol.eud_runtime && game_st.eud_any && (game_st.eud_runtime_parts & 2) &&
+			game_st.eud_node_trig.size() <= (eud::str_base_scr - eud::trig_heap_base) / eud::trig_node_size;
+	}
+	bool eud_cp_any() const {
+		return st.game->qol.eud_runtime && game_st.eud_any && (game_st.eud_runtime_parts & 1);
+	}
+	static uint32_t eud_node_addr(uint32_t k) {
+		return eud::trig_heap_base + k * eud::trig_node_size;
+	}
+	uint32_t eud_heap_size() const {
+		return (uint32_t)game_st.eud_node_trig.size() * eud::trig_node_size;
+	}
+	// Load-time contents of plain memory the runtime gives meaning to (dword aligned): list headers,
+	// the map's trigger nodes and the location table's string ids. Writes go to the plain store.
+	uint32_t eud_trigmem_base(uint32_t addr) const {
+		if (addr - eud::trig_heap_base < eud_heap_size()) {
+			uint32_t k = (addr - eud::trig_heap_base) / eud::trig_node_size, o = (addr - eud::trig_heap_base) % eud::trig_node_size;
+			if (o >= 8) {
+				const uint8_t* p = &game_st.trig_raw[(size_t)game_st.eud_node_trig[k] * 2400 + o - 8];
+				return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+			}
+			uint32_t pl = 0;
+			while (pl != 7 && k >= game_st.eud_list_first[pl] + game_st.eud_list_count[pl]) ++pl;
+			uint32_t hdr = eud::trig_lists + 12 * pl, first = game_st.eud_list_first[pl], n = game_st.eud_list_count[pl];
+			if (o == 0) return k == first ? hdr + 4 : eud_node_addr(k - 1);
+			return k + 1 == first + n ? ~(hdr + 4) : eud_node_addr(k + 1);
+		}
+		if (addr - eud::trig_lists < eud::trig_lists_end - eud::trig_lists) {
+			uint32_t pl = (addr - eud::trig_lists) / 12, f = (addr - eud::trig_lists) % 12, hdr = eud::trig_lists + 12 * pl;
+			uint32_t first = game_st.eud_list_first[pl], n = game_st.eud_list_count[pl];
+			if (f == 0) return 0;
+			if (f == 4) return n ? eud_node_addr(first + n - 1) : hdr + 4;
+			return n ? eud_node_addr(first) : ~(hdr + 4);
+		}
+		const uint32_t loc_base = 0x0058DC60u;
+		if (addr - loc_base < 255 * 20 && (addr - loc_base) % 20 == 16) {
+			size_t i = (addr - loc_base) / 20;
+			return i < game_st.location_string_ids.size() ? game_st.location_string_ids[i] : 0u;
+		}
+		return eud_scr_base(addr);
+	}
+
+	// Pool list ends as 1.16.1 keeps them: first = next free slot, last = slot 1 (the pool is filled from the top down).
+	template<typename C>
+	uint32_t eud_pool_end(const C& c, uint32_t base, uint32_t stride, bool last) const {
+		size_t slot;
+		if (last) {
+			if (c.size < c.capacity) slot = 1;
+			else if (c.free_list.empty()) return 0;
+			else slot = c.free_list.back().index;
+		} else if (!c.free_list.empty()) slot = c.free_list.front().index;
+		else if (c.size == c.capacity) return 0;
+		else slot = c.size == 0 ? 0 : c.capacity - c.size;
+		return base + stride * (uint32_t)slot;
+	}
+	// A unit link as a CUnit address; the end of a list (the sim's sentinel) is BW's null.
+	uint32_t eud_unit_ref(const unit_t* o) const {
+		if (!o || o == &*st.visible_units.cend() || o == &*st.hidden_units.cend() || o == &*st.map_revealer_units.cend() ||
+			o == &*st.dead_units.cend() || o == &*st.units_container.free_list.cend()) return 0;
+		return eud::cunit_base + 336u * (uint32_t)o->index;
+	}
+	template<typename L>
+	uint32_t eud_unit_list_end(const L& l, bool last) const {
+		if (l.empty()) return 0;
+		return eud::cunit_base + 336u * (uint32_t)(last ? l.back() : l.front()).index;
+	}
+	// SC:R's values for plain memory the sim has no field for: fixed words, the 1.16.1 list heads (units, sprites,
+	// bullets, orders) built from the sim's own lists, and the first player's force.
+	uint32_t eud_scr_base(uint32_t addr) const {
+		uint32_t v;
+		if (eud::scr_word_get(addr, &v)) return v;
+		switch (addr) {
+		case 0x00628430: return eud_unit_list_end(st.visible_units, false);
+		case 0x0059CC9C: return eud_unit_list_end(st.visible_units, true);
+		case 0x006283EC: return eud_unit_list_end(st.hidden_units, false);
+		case 0x00628428: return eud_unit_list_end(st.hidden_units, true);
+		case 0x0062843C: return eud_pool_end(st.units_container, eud::cunit_base, 336, true);
+		case 0x0063FE30: return eud_pool_end(st.sprites_container, 0x00629D98, 0x24, false);
+		case 0x0063FE34: return eud_pool_end(st.sprites_container, 0x00629D98, 0x24, true);
+		case 0x0064B2E0: return eud_pool_end(st.orders_container, 0x006416A0, 20, false);
+		case 0x0064B2E4: return eud_pool_end(st.orders_container, 0x006416A0, 20, true);
+		case 0x0064EED8: return eud_pool_end(st.bullets_container, 0x0064B2E8, 0x70, false);
+		case 0x0064EEDC: return eud_pool_end(st.bullets_container, 0x0064B2E8, 0x70, true);
+		default: return 0;
+		}
+	}
+
+	// A defeated / departed player's list is empty (1.16.1 frees it; the engine clears running_triggers).
+	void eud_trigmem_clear_list(int p) {
+		if (!eud_trigmem() || p < 0 || p >= 8) return;
+		uint32_t hdr = eud::trig_lists + 12 * (uint32_t)p;
+		eud_store_set(hdr + 4, hdr + 4);
+		eud_store_set(hdr + 8, ~(hdr + 4));
+	}
+
+	// Node fields: the heap and the STR section are plain memory, so they skip the region lookups
+	// (same result as eud_read / eud_write there); anything else (a node in the location table) goes the long way.
+	uint32_t eud_nrd(uint32_t a) const {
+		if (a - eud::trig_heap_base < eud_heap_size()) return eud_store_get(a);
+		const a_vector<uint8_t>& str = st.eud_str.empty() ? game_st.str_section : st.eud_str;
+		uint32_t o = a - eud_str_base();
+		if (o < str.size() && str.size() - o >= 4) return (uint32_t)str[o] | (uint32_t)str[o + 1] << 8 | (uint32_t)str[o + 2] << 16 | (uint32_t)str[o + 3] << 24;
+		return eud_read(a);
+	}
+	void eud_nwr(uint32_t a, uint32_t v, uint32_t mask = ~0u) {
+		if (a - eud::trig_heap_base < eud_heap_size()) {
+			uint32_t old = eud_store_get(a), nv = (old & ~mask) | (v & mask);
+			if (nv != old) eud_store_set(a, nv);
+			return;
+		}
+		eud_write(a, v, mask);
+	}
+	uint8_t eud_rd8(uint32_t a) const {
+		return (uint8_t)(eud_nrd(a & ~3u) >> (8 * (a & 3)));
+	}
+	void eud_wr8(uint32_t a, uint8_t v) {
+		eud_nwr(a & ~3u, (uint32_t)v << (8 * (a & 3)), 0xffu << (8 * (a & 3)));
+	}
+
+	// 0x489200: conditions in order; a disabled one passes (checked before the end marker).
+	bool eud_node_conditions(uint32_t node, int owner) {
+		for (uint32_t k = 0; k != 16; ++k) {
+			uint32_t c = node + 8 + 20 * k;
+			uint32_t w3 = eud_nrd(c + 12), w4 = eud_nrd(c + 16);
+			if ((w4 >> 8) & 2) continue;
+			if (!(w3 >> 24)) break;
+			trigger::condition cd;
+			cd.location = (int)eud_nrd(c);
+			cd.group = (int)eud_nrd(c + 4);
+			cd.count_n = (int)eud_nrd(c + 8);
+			cd.unit_id = (int)(w3 & 0xffff);
+			cd.num_n = (int)((w3 >> 16) & 0xff);
+			cd.type = (int)(w3 >> 24);
+			cd.extra_n = (int)(w4 & 0xff);
+			cd.flags = (int)((w4 >> 8) & 0xff);
+			cd.unk = (int)(w4 >> 16);
+			if (!test_trigger_condition(cd, owner)) return false;
+		}
+		return true;
+	}
+
+	// 0x489130: actions from the node's current index; every field is read when its action runs,
+	// so earlier actions of the same trigger may have rewritten it.
+	void eud_node_actions(execute_trigger_struct& ets, int owner, uint32_t node) {
+		const uint32_t flags_at = node + 0x948, index_at = node + 0x967;
+		eud_nwr(flags_at, eud_nrd(flags_at) | 1);
+		running_trigger rt;
+		while (!st.eud_rejected) {
+			uint32_t idx = eud_rd8(index_at);
+			if (idx >= 64) break;
+			uint32_t a = node + 0x148 + 32 * idx;
+			uint32_t w6 = eud_nrd(a + 24), w7 = eud_nrd(a + 28);
+			uint8_t afl = (uint8_t)w7;
+			if (afl & 2) {
+				eud_wr8(index_at, (uint8_t)(idx + 1));
+				continue;
+			}
+			if (!((w6 >> 16) & 0xff)) {
+				eud_wr8(index_at, 64);
+				break;
+			}
+			trigger::action ac;
+			ac.location = (int)eud_nrd(a);
+			ac.string_index = (int)eud_nrd(a + 4);
+			ac.sound_index = (int)eud_nrd(a + 8);
+			ac.time_n = (int)eud_nrd(a + 12);
+			ac.group_n = (int)eud_nrd(a + 16);
+			ac.group2_n = (int)eud_nrd(a + 20);
+			ac.extra_n = (int)(w6 & 0xffff);
+			ac.type = (int)((w6 >> 16) & 0xff);
+			ac.num_n = (int)(w6 >> 24);
+			ac.flags = afl;
+			ac.unk = (int)((w7 >> 8) & 0xff);
+			ac.maskflag = (int)(w7 >> 16);
+			uint32_t fl = eud_nrd(flags_at);
+			rt.flags = (int)fl;
+			running_trigger::action ra;
+			ra.flags = afl;
+			bool go_on = execute_trigger_action(ets, owner, rt, ra, ac);
+			if ((uint8_t)ra.flags != afl) eud_wr8(a + 28, (uint8_t)ra.flags);
+			if ((uint32_t)rt.flags != fl) eud_nwr(flags_at, (uint32_t)rt.flags);
+			if (!go_on) break;
+			eud_wr8(index_at, (uint8_t)(eud_rd8(index_at) + 1));
+		}
+		if (eud_rd8(index_at) >= 64) {
+			uint32_t fl = eud_nrd(flags_at);
+			if (fl & 4) {
+				eud_nwr(flags_at, fl & ~0x51u);
+				eud_wr8(index_at, 0);
+			} else eud_nwr(flags_at, fl | 8);
+		}
+	}
+
+	// 0x48A4A0 / 0x489450: each active player's list from the first node, CP = the player; the next
+	// node is read after the trigger ran (relinking is how eudplib jumps). Returns whether any list
+	// had nodes (1.16.1 then applies victory states).
+	bool eud_run_trigger_lists(execute_trigger_struct& ets) {
+		bool any = false;
+		size_t budget = (size_t)1 << 26;   // 1.16.1 has no limit (a cycle hangs it); map init loops need ~4e7 nodes
+		for (int i : active_players()) {
+			st.trigger_cp = i;
+			uint32_t node = eud_nrd(eud::trig_lists + 12 * (uint32_t)i + 8);
+			if ((int32_t)node <= 0) continue;
+			any = true;
+			for (; (int32_t)node > 0 && budget && !st.eud_rejected; node = eud_nrd(node + 4), --budget) {
+				uint32_t fl = eud_nrd(node + 0x948);
+				if (fl & 8) continue;
+				eud_store_set(eud::trig_current, node);
+				if (eud::trig_node_hook()) eud::trig_node_hook()(node);
+				if (!(fl & 1)) {
+					if (!eud_node_conditions(node, i)) continue;
+					eud_wr8(node + 0x967, 0);
+				}
+				eud_node_actions(ets, i, node);
+			}
+		}
+		return any;
 	}
 	void eud_store_set(uint32_t addr, uint32_t v) {
 		st.eud_deaths[(addr - eud::deaths_base) / 4u] = (int32_t)v;
@@ -21176,12 +21665,13 @@ struct state_functions {
 		case r_alliances: return (uint32_t)st.alliances[i / 12][i % 12];
 		case r_objectives: return (uint32_t)(i < 8 ? st.mission_objectives_string[i] : 0);
 		case r_cp: return (uint32_t)st.trigger_cp;
-		case r_str_ptr: return (game_st.str_section.empty() ? 0u : eud::str_base) + st.eud_str_delta;
+		case r_str_ptr: return (game_st.str_section.empty() ? 0u : eud_str_base()) + st.eud_str_delta;
 		case r_trigger_timer: return (uint32_t)st.trigger_timer;
 		case r_player_struct:
 			// +8 type (in-game controller), +9 race; ids, storm ids and names are not modelled
 			if (i % 36 == 8) return (uint32_t)st.players[i / 36].controller & 0xff;
 			if (i % 36 == 9) return (uint32_t)st.players[i / 36].race & 0xff;
+			if (i % 36 == 10 && i / 36 < 8) return (uint32_t)(st.players[i / 36].force + 1) & 0xff;
 			*mapped = 0;
 			return 0;
 		case r_countdown: return (uint32_t)(st.countdown_timer_ms / 1000);
@@ -21204,20 +21694,19 @@ struct state_functions {
 			}
 		}
 		case r_keys: case r_input_ignored: return 0;
-		case r_first_empty_unit: {
+		case r_first_empty_unit:
 			// Head of the free list, or the slot the pool would grow into next (computed: growing here would reorder frees).
-			auto& c = st.units_container;
-			size_t slot;
-			if (!c.free_list.empty()) slot = c.free_list.front().index;
-			else if (c.size == c.capacity) return 0;
-			else slot = c.size == 0 ? 0 : c.capacity - c.size;
-			return eud::cunit_base + 336u * (uint32_t)slot;
-		}
+			return eud_pool_end(st.units_container, eud::cunit_base, 336, false);
 		case r_cunit: {
 			unit_t* u = eud_cunit(i / 84);
 			*mapped = 0;
 			if (!u) return 0;
 			switch (i % 84 * 4) {
+			case 0x00: case 0x04: {
+				auto* l = (const std::pair<unit_t*, unit_t*>*)&u->link;
+				*mapped = ~0u;
+				return eud_unit_ref(i % 84 * 4 ? l->second : l->first);
+			}
 			case 0x08: *mapped = ~0u; return (uint32_t)u->hp.raw_value;
 			case 0x28: *mapped = ~0u; return eud_u16pair(u->sprite->position.x, u->sprite->position.y);
 			case 0x34: *mapped = ~0u; return (uint32_t)u->flingy_top_speed.raw_value;
@@ -21399,7 +21888,7 @@ struct state_functions {
 		case r_alliances: if (i / 12 != i % 12) st.alliances[i / 12][i % 12] = u8; break;
 		case r_objectives: if (i < 8) st.mission_objectives_string[i] = (int)v; break;
 		case r_cp: st.trigger_cp = (int)v; break;
-		case r_str_ptr: st.eud_str_delta = v - (game_st.str_section.empty() ? 0u : eud::str_base); break;
+		case r_str_ptr: st.eud_str_delta = v - (game_st.str_section.empty() ? 0u : eud_str_base()); break;
 		case r_trigger_timer: st.trigger_timer = (int)v; break;
 		case r_player_struct: break;
 		case r_countdown: st.countdown_timer_ms = (int)v * 1000; break;
@@ -21662,9 +22151,9 @@ struct state_functions {
 	// One byte of emulated memory. *engine = whether the engine owns it (else the plain store).
 	uint8_t eud_byte_get(uint32_t a, bool* engine) const {
 		const a_vector<uint8_t>& str = st.eud_str.empty() ? game_st.str_section : st.eud_str;
-		if (a - eud::str_base < str.size()) {
+		if (a - eud_str_base() < str.size()) {
 			*engine = true;
-			return str[a - eud::str_base];
+			return str[a - eud_str_base()];
 		}
 		uint8_t rv;
 		if (eud_req_byte(a, &rv)) {
@@ -21701,6 +22190,29 @@ struct state_functions {
 		return v;
 	}
 
+	// SC:R-like refusal: the first rejected address ends the map's triggers (eud_reject_finish defeats the players).
+	// Only addresses the map names itself (a constant player field) count: a Current Player access is a pointer
+	// followed, and wherever the sim has no value for the word it came from the pointer is 0, not what SC:R holds.
+	void eud_check_access(uint32_t addr) const {
+		if (st.eud_rejected || !st.game->qol.eud_runtime || !game_st.eud_any || !eud::scr_rejects(addr)) return;
+		st.eud_rejected = true;
+		st.eud_reject_addr = addr;
+	}
+	void eud_reject_finish() {
+		if (!st.eud_rejected || st.eud_reject_done) return;
+		st.eud_reject_done = true;
+		st.trigger_cp = -1;
+		st.trigger_cp_live = false;
+		execute_trigger_struct ets;
+		bool first = true;
+		for (int p : active_players()) {
+			if (first) on_trigger_display_text(p, format("EUD map not supported (0x%08X)", st.eud_reject_addr));
+			first = false;
+			ets.victory_state[p] = 2;
+		}
+		apply_victory_states(ets);
+	}
+
 	// Writes the bits of `mask` (SC:R masked Set Deaths; 0xffffffff otherwise).
 	void eud_write(uint32_t addr, uint32_t value, uint32_t mask = ~0u) {
 		uint32_t old = eud_read(addr);
@@ -21708,9 +22220,9 @@ struct state_functions {
 		if (nv == old) return;
 		for (uint32_t k = 0; k != 4;) {
 			uint32_t a = addr + k;
-			if (a - eud::str_base < game_st.str_section.size()) {
+			if (a - eud_str_base() < game_st.str_section.size()) {
 				if (st.eud_str.empty()) st.eud_str = game_st.str_section;
-				st.eud_str[a - eud::str_base] = (uint8_t)(nv >> (8 * k));
+				st.eud_str[a - eud_str_base()] = (uint8_t)(nv >> (8 * k));
 				++k;
 				continue;
 			}
@@ -21804,7 +22316,7 @@ struct state_functions {
 	// current player is the (possibly overridden) trigger player, other ids are raw (EPD).
 	template<typename F>
 	void eud_for_death_players(int owner, uint32_t player, F&& f) const {
-		if (player == 13) { f((uint32_t)(st.trigger_cp >= 0 ? st.trigger_cp : owner)); return; }
+		if (player == 13) { f((uint32_t)(st.trigger_cp >= 0 || st.trigger_cp_live ? st.trigger_cp : owner)); return; }
 		if (player < 12 || player >= 27) { f(player); return; }
 		for (int p : trigger_players(owner, (int)player)) f((uint32_t)p);
 	}
@@ -21813,7 +22325,7 @@ struct state_functions {
 	// handles the rest exactly as before).
 	bool eud_death_access(int owner, uint32_t player, uint32_t unit, bool masked) const {
 		if (masked || player >= 27) return true;
-		if (player == 13 && st.trigger_cp >= 0 && st.trigger_cp != owner) return true;
+		if (player == 13 && (st.trigger_cp >= 0 || st.trigger_cp_live) && st.trigger_cp != owner) return true;
 		return unit >= 228 && (unit < 229 || unit > 232) && !is_ext_unit_type((UnitTypes)unit);
 	}
 
@@ -21914,6 +22426,7 @@ struct state_functions {
 					if (c.unk != 0x4353 && p < 12 && (uint32_t)c.unit_id < 228) v += (uint32_t)st.unit_deaths[p][(UnitTypes)c.unit_id];
 					else {
 						uint32_t addr = eud_index_addr((uint32_t)c.unit_id * 12u + p);
+						if (c.group != 13) eud_check_access(addr);
 						uint32_t rv = eud_read(addr);
 						if (eud::access_hook()) eud::access_hook()(addr, false, eud::find_region(addr), rv);
 						v += rv & mask;
@@ -22156,10 +22669,6 @@ struct state_functions {
 		return nullptr;
 	}
 
-	struct execute_trigger_struct {
-		std::array<int, 12> victory_state{};
-	};
-
 	// Map string access at trigger runtime (CHK string refs are 1-based).
 	a_string trigger_string(size_t index) const {
 		if (index == 0) return a_string();
@@ -22365,14 +22874,20 @@ struct state_functions {
 					unit_t* u = trigger_create_unit(ut, pos, p);
 					if (u && a.group2_n >= 1 && a.group2_n <= 64) {
 						auto& prop = game_st.uprp.at(a.group2_n - 1);
-						if (prop.valid_properties & 0x2) set_unit_hp(u, unit_max_hp(u) * (int)prop.hp_percent / 100);
+						if (prop.valid_properties & 0x2) set_unit_hp(u, fp8::from_raw((fp8::raw_type)std::max((uint32_t)unit_max_hp(u).raw_value * (uint32_t)prop.hp_percent / 100u, 1u)));
 						if ((prop.valid_properties & 0x4) && u->unit_type->has_shield) u->shield_points = fp8::integer(u->unit_type->shield_points) * (int)prop.shield_percent / 100;
 						if (prop.valid_properties & 0x8) u->energy = unit_max_energy(u) * (int)prop.energy_percent / 100;
 						if ((prop.valid_properties & 0x10) && ut_resource(u)) set_unit_resources(u, (int)prop.resources);
 						if ((prop.valid_properties & 0x20) && prop.units_in_hangar) fill_initial_hangar(u, prop.units_in_hangar);
+						// 1.16.1 0x4CD480 also applies cloak, burrow and hallucination (lifted is not done)
+						int set_flags = prop.valid_flags & prop.unit_flags;
+						if ((set_flags & 0x1) && initial_unit_may_cloak(u)) cloak_initial_unit(u);
+						if ((set_flags & 0x2) && initial_unit_may_burrow(u)) burrow_initial_unit(u);
+						if (set_flags & 0x8) make_unit_hallucination(u);
 						if ((prop.valid_flags & 0x10) && (prop.unit_flags & 0x10)) {
 							if (!u_invincible(u)) u_set_status_flag(u, unit_t::status_flag_invincible);
 						}
+						if (unit_is(u, UnitTypes::Zerg_Broodling)) set_remove_timer(u);
 					}
 				}
 			}
@@ -22517,7 +23032,7 @@ struct state_functions {
 					}
 					if (!ok) continue;
 					hide_unit(u);
-					kill_unit(u);
+					kill_unit(u, false); // 1.16.1: Remove Unit adds no death count (protoss08 relies on it)
 				}
 			}
 			return true;
@@ -22560,7 +23075,7 @@ struct state_functions {
 					}
 					if (!ok) return;
 					hide_unit(u);
-					kill_unit(u);
+					kill_unit(u, false); // 1.16.1: Remove Unit adds no death count (protoss08 relies on it)
 					if (remaining > 0) --remaining;
 
 				};
@@ -22747,6 +23262,7 @@ struct state_functions {
 				uint32_t amount = (uint32_t)a.group2_n;
 				eud_for_death_players(owner, (uint32_t)a.group_n, [&](uint32_t p) {
 					uint32_t addr = eud_index_addr((uint32_t)a.extra_n * 12u + p);
+					if (a.group_n != 13) eud_check_access(addr);
 					uint32_t old = eud_read(addr), nv = old;
 					if (a.num_n == 7) nv = amount;
 					else if (a.num_n == 8) nv = old + amount;
@@ -22827,7 +23343,8 @@ struct state_functions {
 				unit_t* u = trigger_find_unit(owner, loc, a.group_n, a.extra_n);
 				if (u) pos = u->sprite->position;
 				auto& target_loc = st.locations.at(a.group2_n - 1);
-				xy diff = pos - (loc.area.from + loc.area.to) / 2;
+				// 1.16.1 0x4C7460 centres the moved location on the unit (no unit: on the source centre)
+				xy diff = pos - (target_loc.area.from + target_loc.area.to) / 2;
 				xy from = target_loc.area.from + diff;
 				xy to = target_loc.area.to + diff;
 				if (from.x < 0) {
@@ -23076,6 +23593,24 @@ struct state_functions {
 		return true;
 	}
 
+	// 1.16.1 0x4ab230: id by race and the expansion flag (0x58f440): 'xMCx' with it, 'xMCu' without.
+	static uint32_t ai_melee_script_id(race_t r, bool expansion) {
+		char c = r == race_t::zerg ? 'Z' : r == race_t::terran ? 'T' : r == race_t::protoss ? 'P' : 0;
+		if (!c) return 0;
+		return (uint32_t)c | ((uint32_t)'M' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)(expansion ? 'x' : 'u') << 24);
+	}
+
+	// 1.16.1 0x4ab230: slots 0..7 in order; a computer_game slot with a resolved race starts its melee script.
+	std::array<uint32_t, 8> ai_start_melee_scripts(bool expansion) {
+		std::array<uint32_t, 8> started{};
+		for (size_t i = 0; i != 8; ++i) {
+			if (st.players[i].controller != player_t::controller_computer_game) continue;
+			uint32_t id = ai_melee_script_id(st.players[i].race, expansion);
+			if (id && ai_start_script((int)i, id)) started[i] = id;
+		}
+		return started;
+	}
+
 	int ai_owned_count(int owner, int unit_id, bool completed_only) const {
 		if ((size_t)unit_id >= 228) return 0;
 		int r = st.completed_unit_counts[owner].at((UnitTypes)unit_id);
@@ -23110,6 +23645,39 @@ struct state_functions {
 			}
 		}
 		if (ai.build_goals.size() < 48) ai.build_goals.push_back({unit_id, count, goal_town});
+	}
+
+	// 0x431F90: append to the first empty slot of the town table, never merging with an earlier entry
+	// (a script that says build 4 SCV then build 7 SCV owns two entries). Only a computer player has one.
+	void ai_town_goal_add(state::ai_player_t& ai, int unit_id, int count, int pri, bool global, xy town, int cls = 0) {
+		if (cls == 0 && (count > 0x1e || (size_t)unit_id >= 228)) return; // 0x4323D0
+		if (ai.town_goals.size() >= 100 || !count) return;
+		ai.town_goals.push_back({(uint8_t)count, (uint8_t)pri, (uint8_t)global, (uint8_t)cls, (uint16_t)unit_id, town});
+	}
+
+	// The scripts of a melee computer player: production goes through the request heap (0x436320 / 0x4361A0).
+	// 0x45B96C taken literally: train / do_morph / wait_force post their unit for 0x433890 and train blocks the
+	// script until the count is reached. Volcanis recording with the hall placement of 0x4348C0: null 155 / wrong
+	// kind 33 against 186 / 14 with the engine goals; without it Zerg wait_train never gets its army.
+#ifndef OPENBW_AI_HINT_TRAIN
+#define OPENBW_AI_HINT_TRAIN 1
+#endif
+	static constexpr bool ai_hint_train = OPENBW_AI_HINT_TRAIN;
+	bool ai_melee_script(int p) const { return !st.ai_players[p].campaign && ai_region_computer(p); }
+
+	// 0x45B100: units of the type, tanks of both modes together.
+	int ai_train_count(int p, int id, bool completed) const {
+		int n = ai_owned_count(p, id, completed);
+		if (id == 5) n += ai_owned_count(p, 0x1e, completed);
+		else if (id == 0x1e) n += ai_owned_count(p, 5, completed);
+		return n;
+	}
+
+	// 0x45B96C: fewer than `count` of the type: post it for 0x433890 and report that the script waits.
+	bool ai_train_hint(int p, int id, int count, bool completed) {
+		if (ai_train_count(p, id, completed) >= count) return false;
+		st.ai_players[p].train_hint = (uint16_t)(id + 1);
+		return true;
 	}
 
 	xy ai_enemy_target(int owner) {
@@ -23323,8 +23891,10 @@ struct state_functions {
 				for (unit_t* u : find_units_noexpand(square_at(ship->sprite->position, 32 * 16))) {
 					if (u->owner != owner || u_flying(u) || ut_building(u) || ut_worker(u)) continue;
 					if (!u_completed(u) || unit_dying(u)) continue;
-					if (unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner))
+					if (unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner)) {
+						ai_region_unit_taken(u);
 						set_unit_order(u, get_order_type(Orders::AttackMove), target);
+					}
 				}
 				ai.transport_phase = 0; ai.transport_ship = unit_id{};
 				return;
@@ -23384,6 +23954,7 @@ struct state_functions {
 				if (unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner)) {
 					// ground units cannot walk across water -- hand the ground wave
 					// to the transport op; air (u_flying) crosses on its own.
+					ai_region_unit_taken(u);
 					if (ai.campaign && !u_flying(u) && !ai_unit_reaches(u, target)) ai_transport_request(owner, target);
 					else set_unit_order(u, get_order_type(Orders::AttackMove), target);
 					--n;
@@ -23454,6 +24025,7 @@ struct state_functions {
 			if (oid != Orders::Guard && oid != Orders::PlayerGuard && oid != Orders::Nothing) continue;
 			if (unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner)) {
 				// ground wave across water -> transport op; air crosses directly.
+				ai_region_unit_taken(u);
 				if (!u_flying(u) && !ai_unit_reaches(u, target)) ai_transport_request(owner, target);
 				else set_unit_order(u, get_order_type(Orders::AttackMove), target);
 				--budget;
@@ -23553,6 +24125,7 @@ struct state_functions {
 					auto oid = u->order_type->id;
 					if (oid != Orders::Guard && oid != Orders::PlayerGuard && oid != Orders::Nothing) continue;
 					if (!unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner)) continue;
+					ai_region_unit_taken(u);
 					if (ai.campaign && !u_flying(u) && !ai_unit_reaches(u, target)) ai_transport_request(owner, target);
 					else if (u->index < 1700) ai.wave.set(u->index);
 					else set_unit_order(u, get_order_type(Orders::AttackMove), target);
@@ -23621,6 +24194,7 @@ struct state_functions {
 			unit_t* u = &*i;
 			if (!u_completed(u) || unit_dying(u) || ut_building(u) || ut_worker(u)) continue;
 			if (unit_can_receive_order(u, get_order_type(Orders::AttackMove), owner)) {
+				ai_region_unit_taken(u);
 				set_unit_order(u, get_order_type(Orders::AttackMove), target);
 			}
 		}
@@ -23733,6 +24307,7 @@ struct state_functions {
 			case 0x03: // start_town: main base at the owner's start location
 				th.town = game_st.start_locations[owner];
 				ai.town_pos = th.town; // keep the legacy primary anchor in sync
+				ai_region_register_all(owner);
 				break;
 			case 0x04: // start_areatown: town at the RunAIScriptAtLocation region
 				// (the AI's own secondary base). Oracle-measured: 20 aiscript + 35
@@ -23741,14 +24316,17 @@ struct state_functions {
 				// script was not invoked at a location (so melee is unchanged). The
 				// primary anchor (ai.town_pos) stays the main base.
 				th.town = th.loc != xy() ? th.loc : game_st.start_locations[owner];
+				ai_region_register_all(owner);
 				break;
 			case 0x05: // expand (num, block): claim expansion #num
 				ai_expand(owner, (int)args[0], th.town);
 				break;
 			case 0x06: // build (count, unit, priority)
-				ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				if (ai.campaign) ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				else ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town); // 0x45BDDA
 				break;
 			case 0x07: // upgrade (level, upgrade, priority)
+				if (!ai.campaign) ai_town_goal_add(ai, (int)args[1], (int)args[0], (int)args[2], false, th.town, 1); // 0x45BE30
 				for (auto& g : ai.upgrade_goals) {
 					if (g.unit_id == (int)args[1]) { if ((int)args[0] > g.count) g.count = (int)args[0]; goto upgrade_added; }
 				}
@@ -23756,19 +24334,13 @@ struct state_functions {
 				upgrade_added:
 				break;
 			case 0x08: // tech (tech, priority)
+				if (!ai.campaign) ai_town_goal_add(ai, (int)args[0], 1, (int)args[1], false, th.town, 2); // 0x45BE78
 				for (int t : ai.tech_goals) if (t == (int)args[0]) goto tech_added;
 				if (ai.tech_goals.size() < 16) ai.tech_goals.push_back((int)args[0]);
 				tech_added:
 				break;
 			case 0x09: // wait_build (completed)
-				if (ai_owned_count(owner, (int)args[1], true) < (int)args[0]) {
-					// S2b: give up if parked on this same wait too long (the AI can't
-					// make what it's waiting for -- e.g. a Starport/Factory add-on) so
-					// the attack loop that follows still runs.
-					if (th.block_pc == insn_pc && (int)st.current_frame - th.block_since > 2400) {
-						if (trigger_tracing()) trigger_trace_sink()(format("aiscan f%d p%d WAIT_GIVEUP op=0x%02x need=%d unit=%d have=%d\n", (int)st.current_frame, owner, (int)op, (int)args[0], (int)args[1], ai_owned_count(owner, (int)args[1], false)));
-						break;
-					}
+				if (ai_wait_count(owner, (int)args[1], true) < (int)args[0]) {
 					if (th.block_pc != insn_pc) { th.block_pc = insn_pc; th.block_since = (int)st.current_frame; }
 					th.pc = insn_pc;
 					th.wait_until_frame = (int)st.current_frame + 30;
@@ -23777,11 +24349,7 @@ struct state_functions {
 				th.block_pc = 0;
 				break;
 			case 0x0a: case 0x4e: // wait_buildstart / wait_train (incomplete counts too)
-				if (ai_owned_count(owner, (int)args[1], false) < (int)args[0]) {
-					if (th.block_pc == insn_pc && (int)st.current_frame - th.block_since > 2400) {
-						if (trigger_tracing()) trigger_trace_sink()(format("aiscan f%d p%d WAIT_GIVEUP op=0x%02x need=%d unit=%d have=%d\n", (int)st.current_frame, owner, (int)op, (int)args[0], (int)args[1], ai_owned_count(owner, (int)args[1], false)));
-						break;
-					}
+				if ((op == 0x0a ? ai_wait_count(owner, (int)args[1], false) : ai_owned_count(owner, (int)args[1], false)) < (int)args[0]) {
 					if (th.block_pc != insn_pc) { th.block_pc = insn_pc; th.block_since = (int)st.current_frame; }
 					th.pc = insn_pc;
 					th.wait_until_frame = (int)st.current_frame + 30;
@@ -23793,15 +24361,8 @@ struct state_functions {
 				// commands `count` completed of the unit. This is a BLOCKING wait in
 				// BW (grp-toolkit ai_runtime `_WAITS`); a no-op here lets the attack
 				// loop that follows race ahead of the army it is supposed to gather,
-				// launching waves before the force exists. Same (completed) count and
-				// block-timeout safety as wait_build (0x09) so a script waiting on an
-				// un-makeable unit (missing tech/addon) still frees itself after
-				// ~2400 frames instead of deadlocking the thread.
-				if (ai_owned_count(owner, (int)args[1], true) < (int)args[0]) {
-					if (th.block_pc == insn_pc && (int)st.current_frame - th.block_since > 2400) {
-						if (trigger_tracing()) trigger_trace_sink()(format("aiscan f%d p%d WAIT_GIVEUP op=0x%02x need=%d unit=%d have=%d\n", (int)st.current_frame, owner, (int)op, (int)args[0], (int)args[1], ai_owned_count(owner, (int)args[1], false)));
-						break;
-					}
+				// launching waves before the force exists. Completed units, no time limit.
+				if (ai_hint_train && ai_melee_script(owner) ? ai_train_hint(owner, (int)args[1], (int)args[0], true) : ai_owned_count(owner, (int)args[1], true) < (int)args[0]) { // 0x45B96C
 					if (th.block_pc != insn_pc) { th.block_pc = insn_pc; th.block_since = (int)st.current_frame; }
 					th.pc = insn_pc;
 					th.wait_until_frame = (int)st.current_frame + 30;
@@ -23846,6 +24407,8 @@ struct state_functions {
 						if (ut_building(gu) || ut_worker(gu) || gu->index >= 1700) continue;
 						ai.garrison.set(gu->index);
 					}
+					for (auto& tg : ai.town_goals) if (!tg.cls) ai_add_goal(ai, tg.id, tg.count, tg.town);
+					ai.town_goals.clear();
 				}
 				ai.campaign = true;
 				if (trigger_tracing()) {
@@ -23894,18 +24457,33 @@ struct state_functions {
 				// opcode cannot over-expand (ai_expand no-ops once depots > num or
 				// one is already pending).
 				ai_expand(owner, 2, th.town);
+				ai_region_capt_expand(owner);
 				break;
-			case 0x22: // default_min (b): default minimum unit counts. We have no
-			case 0x23: // defaultbuild_off: ...default build set to toggle, so these
-				// are recognized no-ops -- acknowledged so they stop logging
-				// UNIMPLEMENTED. Production is driven by the script's explicit
-				// build/train goals + the campaign manager, not a default set.
+			case 0x5c: ai_region_guard_all(owner); break;
+			case 0x26: ai_region_move_dt(owner, th.loc); break;
+			case 0x6e: ai_region_help_iftrouble(owner); break;
+			case 0x2a: ai_region_value_area(owner, th.loc); break;
+			case 0x2f: ai_region_clear_area(owner, th.area); break;
+			case 0x5b: ai_region_implode(owner); break;
+			case 0x22: // default_min (b): also the 1.16.1 default region defence value (0x69010A)
+				ai.region_default = (uint8_t)args[0];
+				break;
+			case 0x32: ai.farms_notiming = true; break;
+			case 0x43: ai.creep_flag = args[0] == 4; break; // creep
+			case 0x33: ai.farms_notiming = false; break;
+			case 0x23: // defaultbuild_off (0x45C0F6): 0x433890 stops picking units by itself
+				ai.default_build_off = true;
+				break;
+			case 0x36: // default_build (0x45C111)
+				ai.default_build_off = false;
 				break;
 			case 0x0b: // attack_clear
 				ai.attack_group.clear();
+				if (!ai.campaign) ai_attack_clear(owner); // 0x45BCE4
 				break;
 			case 0x0c: // attack_add
 				if (ai.attack_group.size() < 24) ai.attack_group.push_back({(int)args[1], (int)args[0]});
+				if (!ai.campaign) ai_attack_add(owner, (int)args[0], (int)args[1]); // 0x45BD5A
 				break;
 			case 0x3d: // place_guard (unit, count): keep guards trained
 				ai_add_goal(ai, (int)args[0], (int)args[1], th.town);
@@ -23917,6 +24495,11 @@ struct state_functions {
 				// Build the defenders, and reserve them: a script that asks
 				// for them clearly does not want them in the next attack wave.
 				ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				if ((size_t)args[1] < 228 && args[0] > 0) {
+					bool have_build = false;
+					for (int t : ai.defense_build) if (t == (int)args[1]) have_build = true;
+					if (!have_build && ai.defense_build.size() < 16) ai.defense_build.push_back((int)args[1]);
+				}
 				// fallthrough
 			case 0x17: case 0x18: case 0x19: case 0x1a: // defenseuse_gg/ag/ga/aa
 				if (!ai_is_defense_unit(ai, (int)args[1]) && ai.defense_units.size() < 16) {
@@ -23928,26 +24511,129 @@ struct state_functions {
 				// any category releases the whole reserve. Scripts issue the
 				// four clears together, so in practice this matches.
 				ai.defense_units.clear();
+				ai.defense_build.clear();
 				break;
-			case 0x0d: case 0x0e: // attack_prepare / attack_do
-				// v1.0.17: a campaign script (start_campaign) trains its wave at
-				// attack_prepare and sends it at attack_do, the garrison stays home.
-				if (ai.campaign) {
-					if (op == 0x0d) ai_campaign_wave_prepare(owner);
-					else ai_campaign_wave_do(owner);
-					break;
+			// Campaign players keep the engine wave system until it is calibrated against
+			// real-game replays; the region pipeline is melee only.
+			case 0x0d: // attack_prepare: 0x45BDB0
+				if (ai.campaign) { ai_campaign_wave_prepare(owner); break; }
+				ai_attack_start(owner, th.loc, true, false);
+				break;
+			case 0x0e: // attack_do: 0x45B9BD, waits 30 frames while the target is being staged
+				if (ai.campaign) { ai_campaign_wave_do(owner); break; }
+				if (!ai_attack_start(owner, th.loc, true, false)) {
+					th.pc = insn_pc;
+					th.wait_until_frame = (int)st.current_frame + 30;
+					return;
 				}
-				// In BW the military manager launches the wave once
-				// attack_prepare finishes grouping; melee scripts never
-				// execute attack_do themselves, so both send the wave here.
-				ai_attack_do(owner);
 				break;
-			case 0x1f: // send_suicide
-				ai_send_suicide(owner);
+			case 0x64: // quick_attack: 0x45BD7B
+				if (ai.campaign) break;
+				ai_attack_start(owner, th.loc, true, false);
+				ai.attack_frame = (uint32_t)trigger_elapsed_seconds() - 175;
 				break;
-			case 0x24: case 0x61: // stop / kill_thread
+			case 0x63: // wait_finishattack: 0x45B9F1
+				if (!ai.campaign && ai_attack_running(owner)) {
+					th.pc = insn_pc;
+					th.wait_until_frame = (int)st.current_frame + 30;
+					return;
+				}
+				break;
+			case 0x4d: if (!ai.campaign) ai.target_expansion = true; break; // 0x45C374
+			case 0x4f: if (!ai.campaign) ai.attack_budget = (uint8_t)args[0]; break; // 0x45C38F
+			case 0x1f: // send_suicide: 0x45C06F
+				if (ai.campaign) { ai_send_suicide(owner); break; }
+				ai.attack_group.clear();
+				ai_attack_clear(owner);
+				if (args[0] == 0) ai_attack_suicide(owner);
+				else ai_send_suicide(owner);
+				break;
+			case 0x24: // stop
 				th.active = false;
 				return;
+			case 0x61: // kill_thread (0x45C2E3): every killable thread is killed when it next runs; this one goes on
+				for (auto& pa : st.ai_players) for (auto& t2 : pa.threads) if (t2.active && t2.killable) t2.kill = true;
+				break;
+			case 0x50: // set_gencmd (0x446B10): the thread's location
+				ai.gencmd_area = th.area;
+				break;
+			case 0x51: case 0x65: { // make_patrol 0x43C330 / junkyard_dog 0x43BE50: the player's units in the thread's location
+				if (owner >= 8) break;
+				static_vector<unit_t*, 1700> us;
+				for (unit_t* u : find_units(th.area)) if (u->owner == owner) us.push_back(u);
+				xy c((ai.gencmd_area.from.x + ai.gencmd_area.to.x) / 2, (ai.gencmd_area.from.y + ai.gencmd_area.to.y) / 2);
+				for (unit_t* u : us) {
+					if (op == 0x65) { set_unit_order(u, get_order_type(Orders::JunkYardDog), xy()); continue; }
+					if (!u_can_move(u)) continue;
+					set_unit_order(u, get_order_type(Orders::Patrol), c);
+				}
+				break;
+			}
+			case 0x55: case 0x56: { // enter_transport 0x43C050 / exit_transport 0x43BF00: the player's units in the thread's location
+				if (owner >= 8) break;
+				static_vector<unit_t*, 1700> us;
+				for (unit_t* u : find_units(th.area)) if (u->owner == owner) us.push_back(u);
+				for (unit_t* u : us) {
+					if (op == 0x56) {
+						if (unit_provides_space(u)) set_unit_order(u, get_order_type(Orders::MoveUnload), u);
+						continue;
+					}
+					// 0x4E8740 with 0x4394A0: the nearest own transport with room for the unit.
+					unit_t* t = find_nearest_unit(u, map_bounds(), [&](const unit_t* c) {
+						return unit_provides_space(c) && c->owner == u->owner && unit_can_load_target(c, u);
+					});
+					if (t) set_unit_order(u, get_order_type(Orders::EnterTransport), t);
+				}
+				break;
+			}
+			case 0x49: // rush (kind, block): 0x43B0B0, jump unless the enemy at the attack target is that weak
+				if (owner < 8 && !ai_rush_check(owner, th.loc, (int)args[0])) th.pc = args[1];
+				break;
+			case 0x2b: case 0x2c: // transports_off / check_transports
+				ai.transports_off = op == 0x2b;
+				break;
+			case 0x62: // killable (0x45C2D8)
+				th.killable = true;
+				break;
+			case 0x52: // give_money (0x446B40)
+				if (owner < 8) {
+					if (st.current_minerals[owner] < 500) st.current_minerals[owner] += 2000;
+					if (st.current_gas[owner] < 500) st.current_gas[owner] += 2000;
+				}
+				break;
+			case 0x67: case 0x68: { // disruption_web 0x45C5AA (Corsair) / recall_location 0x45C5FD (Arbiter), 0x45B210 + 0x475260
+				if (owner >= 8) break;
+				bool web = op == 0x67;
+				const tech_type_t* tech = get_tech_type(web ? TechTypes::Disruption_Web : TechTypes::Recall);
+				UnitTypes caster = web ? UnitTypes::Protoss_Corsair : UnitTypes::Protoss_Arbiter;
+				for (unit_t* u : ptr(st.player_units[owner])) {
+					if (!unit_is(u, caster) || u->energy.integer_part() < (int)tech->energy_cost) continue;
+					auto oid = u->order_type->id;
+					if (oid != Orders::ComputerAI && oid != Orders::GuardPost && oid != Orders::Guard) continue;
+					xy c((th.area.from.x + th.area.to.x) / 2, (th.area.from.y + th.area.to.y) / 2);
+					set_unit_order(u, get_order_type(web ? Orders::CastDisruptionWeb : Orders::CastRecall), c);
+					break;
+				}
+				break;
+			}
+			case 0x6c: { // create_unit (type, x, y): 0x4A0AD0, then a cloaker is cloaked at once (0x491A50 / 0x46DD80 / 0x49B2B0)
+				if (args[0] >= 228 || owner >= 8) break;
+				unit_t* u = trigger_create_unit(get_unit_type((UnitTypes)args[0]), xy((int)args[1], (int)args[2]), owner);
+				if (!u) break;
+				int t = (int)u->unit_type->id;
+				const tech_type_t* tech = nullptr;
+				if (t == 1 || t == 0x10 || t == 0x64 || t == 0x63 || t == 0x68 || t == 0x33) tech = get_tech_type(TechTypes::Personnel_Cloaking);
+				else if (t == 8 || t == 0x15) tech = get_tech_type(TechTypes::Cloaking_Field);
+				if (tech && unit_can_use_tech(u, tech, u->owner) && !u_requires_detector(u)) {
+					set_unit_cloaked(u);
+					set_sprite_cloak_modifier(u->sprite, true, true, false, 0, 0);
+					u_set_status_flag(u, unit_t::status_flag_requires_detector);
+					u_set_status_flag(u, unit_t::status_flag_cloaked);
+					if (u->secondary_order_type->id != Orders::Cloak) set_secondary_order(u, get_order_type(Orders::Cloak));
+					u->detected_flags = 0x80000000;
+				}
+				break;
+			}
 			case 0x27: // debug (block, text): jump to block
 				th.pc = args[0];
 				break;
@@ -24013,13 +24699,24 @@ struct state_functions {
 					return;
 				}
 				break;
-			case 0x45: // player_need (count, building): ensure the town has `count`
-				// of the building, building one only if below. Melee-only (146x),
-				// core production. ai_add_goal is idempotent (raises the goal to at
-				// most `count`, honours define_max, never stacks) -- exactly
-				// player_need's semantics -- so it shares the build/train path.
+			case 0x45: // player_need (count, building): a town goal counted over the whole player (0x45BE08)
+				if (ai.campaign) ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				else ai_town_goal_add(ai, (int)args[1], (int)args[0], 0x50, true, th.town);
+				break;
 			case 0x46: case 0x4c: // do_morph / train (count, unit)
 				ai_add_goal(ai, (int)args[1], (int)args[0], th.town);
+				if (ai_hint_train && ai_melee_script(owner)) {
+					// 0x45B96C: train counts every unit of the type, do_morph only completed ones; below the
+					// wanted count the unit is posted for 0x433890 and train blocks until it is reached.
+					bool short_ = ai_train_hint(owner, (int)args[1], (int)args[0], op == 0x46);
+					if (short_ && op == 0x4c) {
+						if (th.block_pc != insn_pc) { th.block_pc = insn_pc; th.block_since = (int)st.current_frame; }
+						th.pc = insn_pc;
+						th.wait_until_frame = (int)st.current_frame + 30;
+						return;
+					}
+					if (op == 0x4c) th.block_pc = 0;
+				}
 				break;
 			case 0x48: // multirun (block): spawn a parallel script thread
 				// open1161HD S3: a multirun child manages the SAME town as its parent,
@@ -24197,7 +24894,7 @@ struct state_functions {
 					if (xy_length(n->sprite->position - u->sprite->position) < 32 * 16) { claimed = true; break; }
 				}
 			}
-			if (claimed) continue;
+			if (claimed || !is_reachable(home, n->sprite->position)) continue;
 			int32_t d = xy_length(n->sprite->position - home);
 			if (d < best_d) {
 				best_d = d;
@@ -24206,6 +24903,29 @@ struct state_functions {
 		}
 		if (!seed) return false;
 		return ai_place_building(owner, get_unit_type(depot_id), seed->sprite->position);
+	}
+
+	void ai_start_research(unit_t* u, const tech_type_t* tech) {
+		int owner = u->owner;
+		st.current_minerals[owner] -= tech->mineral_cost;
+		st.current_gas[owner] -= tech->gas_cost;
+		u->building.researching_type = tech;
+		u->building.upgrade_research_time = tech->research_time;
+		st.tech_researching[owner][tech->id] = true;
+		sprite_run_anim(u->sprite, iscript_anims::IsWorking);
+		set_unit_order(u, get_order_type(Orders::ResearchTech));
+	}
+
+	void ai_start_upgrade(unit_t* u, const upgrade_type_t* up) {
+		int owner = u->owner;
+		st.current_minerals[owner] -= upgrade_mineral_cost(owner, up);
+		st.current_gas[owner] -= upgrade_gas_cost(owner, up);
+		u->building.upgrading_type = up;
+		u->building.upgrade_research_time = upgrade_time_cost(owner, up);
+		u->building.upgrading_level = player_upgrade_level(owner, up->id) + 1;
+		st.upgrade_upgrading[owner][up->id] = true;
+		sprite_run_anim(u->sprite, iscript_anims::IsWorking);
+		set_unit_order(u, get_order_type(Orders::Upgrade));
 	}
 
 	// Periodic macro management: keep workers gathering and work toward
@@ -24348,7 +25068,7 @@ struct state_functions {
 			race_t r = st.players[owner].race;
 			int su = st.supply_used[owner][(size_t)r].integer_part();
 			int sa = st.supply_available[owner][(size_t)r].integer_part();
-			if (sa < 200 && su >= sa - 3) {
+			if ((ai.campaign || !ai_region_computer(owner)) && sa < 200 && su >= sa - 3) {
 				UnitTypes provider = r == race_t::zerg ? UnitTypes::Zerg_Overlord
 					: r == race_t::protoss ? UnitTypes::Protoss_Pylon
 					: UnitTypes::Terran_Supply_Depot;
@@ -24374,8 +25094,8 @@ struct state_functions {
 				(void)want;
 			}
 		}
-		// One research/upgrade attempt per tick.
-		for (int t : ai.tech_goals) {
+		// One research/upgrade attempt per tick (a melee computer asks through the request heap: kinds 5 / 6).
+		if (!ai_melee_script(owner)) for (int t : ai.tech_goals) {
 			const tech_type_t* tech = get_tech_type((TechTypes)t);
 			if (player_has_researched(owner, tech->id) || player_is_researching(owner, tech->id)) continue;
 			for (auto i = st.player_units[owner].begin(); i != st.player_units[owner].end(); ++i) {
@@ -24383,18 +25103,12 @@ struct state_functions {
 				if (!u_completed(u) || unit_dying(u)) continue;
 				if (!unit_can_research(u, tech, owner)) continue;
 				if (!has_available_resources_for(owner, tech, false)) break;
-				st.current_minerals[owner] -= tech->mineral_cost;
-				st.current_gas[owner] -= tech->gas_cost;
-				u->building.researching_type = tech;
-				u->building.upgrade_research_time = tech->research_time;
-				st.tech_researching[owner][tech->id] = true;
-				sprite_run_anim(u->sprite, iscript_anims::IsWorking);
-				set_unit_order(u, get_order_type(Orders::ResearchTech));
+				ai_start_research(u, tech);
 				break;
 			}
 			break;
 		}
-		for (auto& g : ai.upgrade_goals) {
+		if (!ai_melee_script(owner)) for (auto& g : ai.upgrade_goals) {
 			const upgrade_type_t* up = get_upgrade_type((UpgradeTypes)g.unit_id);
 			if (player_upgrade_level(owner, up->id) >= g.count || player_is_upgrading(owner, up->id)) continue;
 			for (auto i = st.player_units[owner].begin(); i != st.player_units[owner].end(); ++i) {
@@ -24402,18 +25116,15 @@ struct state_functions {
 				if (!u_completed(u) || unit_dying(u)) continue;
 				if (!unit_can_upgrade(u, up, owner)) continue;
 				if (!has_available_resources_for(owner, up, false)) break;
-				st.current_minerals[owner] -= upgrade_mineral_cost(owner, up);
-				st.current_gas[owner] -= upgrade_gas_cost(owner, up);
-				u->building.upgrading_type = up;
-				u->building.upgrade_research_time = upgrade_time_cost(owner, up);
-				u->building.upgrading_level = player_upgrade_level(owner, up->id) + 1;
-				st.upgrade_upgrading[owner][up->id] = true;
-				sprite_run_anim(u->sprite, iscript_anims::IsWorking);
-				set_unit_order(u, get_order_type(Orders::Upgrade));
+				ai_start_upgrade(u, up);
 				break;
 			}
 			break;
 		}
+		if (!ai.main_ran) return;
+		// 0x433890: a script goal only gets an idle trainer while the request heap is empty (the engine goal path stands in
+		// for the train hint, see ai_hint_train).
+		if (ai_melee_script(owner) && (ai_hint_train || !ai.requests.empty())) return;
 		// Advance one unmet goal.
 		for (auto& g : ai.build_goals) {
 			const unit_type_t* ut = get_unit_type((UnitTypes)g.unit_id);
@@ -24456,7 +25167,8 @@ struct state_functions {
 					parent = u;
 					break;
 				}
-				if (parent) {
+				if (!parent) continue; // 0x4361A0 pops a request nobody can serve and serves the next one
+				{
 					auto addon_pos_for = [&](xy bpos) {
 						xy p = bpos - parent->unit_type->placement_size / 2;
 						p += ut->addon_position;
@@ -24506,7 +25218,8 @@ struct state_functions {
 				unit_t* trainer = ai_find_trainer(owner, ut);
 				if (trainer) {
 					if (build_queue_push(trainer, ut)) {
-						if (unit_race(ut) == race_t::zerg && unit_is(trainer, UnitTypes::Zerg_Larva)) {
+						// 0x436118: a Larva, Mutalisk or Hydralisk producer gets ZergUnitMorph (Guardian / Devourer / Lurker), else Train
+						if (unit_race(ut) == race_t::zerg && (unit_is(trainer, UnitTypes::Zerg_Larva) || unit_is(trainer, UnitTypes::Zerg_Mutalisk) || unit_is(trainer, UnitTypes::Zerg_Hydralisk))) {
 							set_unit_order(trainer, get_order_type(Orders::ZergUnitMorph));
 						} else {
 							set_secondary_order(trainer, get_order_type(Orders::Train));
@@ -24514,6 +25227,3400 @@ struct state_functions {
 					}
 					break;
 				}
+			}
+		}
+	}
+
+	// --- 1.16.1 AI regions, phase P1 ----------------
+	// Records only: nothing here issues an order, draws from the LCG or touches a unit.
+	// BW region id == regions.regions[] index: 0x49C9F0 is get_region_at (same tile table,
+	// split mask bit, 0x1FFD accessibility, 2500-region cap, empty-region compaction).
+	int ai_region_id_at(xy pos) const {
+		if (pos.x < 0 || pos.y < 0 || pos.x >= (int)game_st.map_width || pos.y >= (int)game_st.map_height) return -1;
+		return (int)get_region_at(pos)->index;
+	}
+
+	// Records are allocated lazily per player; an unallocated array behaves as all-idle.
+	a_vector<state::ai_region_t>& ai_regions_for(int p) {
+		auto& v = st.ai_regions[p];
+		if (v.empty()) {
+			v.resize(game_st.regions.regions.size());
+			for (size_t i = 0; i != v.size(); ++i) {
+				v[i] = {};
+				v[i].id = (uint16_t)i;
+				v[i].player = (uint8_t)p;
+			}
+		}
+		return v;
+	}
+
+	// 0x432AD0: the region holds a unit of `player` that is a building or worker. INFERENCE:
+	// BW walks its per-region unit list (0x430B50); we match by sprite position.
+	bool ai_region_has_presence(int region, int player) const {
+		for (const unit_t* u : ptr(st.player_units[player])) {
+			if (!ut_building(u) && !ut_worker(u)) continue;
+			if (ai_region_id_at(u->sprite->position) == region) return true;
+		}
+		return false;
+	}
+
+	// 0x4390A0 set_region_state.
+	void ai_region_set_state(state::ai_region_t& r, int new_state) {
+		if (r.id == 0) return;
+		auto& ai = st.ai_players[r.player];
+		if (r.state == 0) {
+			bool blocked = game_st.regions.regions[r.id].flags == 0x1ffd;
+			uint16_t defval = ai.campaign ? ai.region_default : 0;
+			r.str_a = r.str_b = r.tot_a = r.tot_b = 0;
+			r.enemy_ground = r.enemy_air = r.unit24 = r.list28 = 0;
+			r.enemy_air_str = r.enemy_gnd_str = 0;
+			r.def_ground = blocked ? 0 : defval;
+			r.def_air = blocked ? defval : 0;
+			if (new_state != 7) r.partner = 0;
+		}
+		r.flags &= ~0x20;
+		r.state = (uint8_t)new_state;
+		switch (new_state) {
+		case 0:
+			r.timer06 = 10;
+			if ((r.flags & 0x40) && !ai.campaign) r.timer06 = 40;
+			break;
+		case 1: case 2:
+			r.timer06 = ai.campaign ? 0x46 : 0xa0;
+			break;
+		case 3:
+			r.flags &= ~0x01;
+			r.timer06 = 10;
+			break;
+		case 4: r.timer06 = 40; break;
+		case 5: r.timer06 = 50; break;
+		case 6:
+			r.timer06 = ai_region_has_presence(r.id, r.player) ? 110 : 100;
+			break;
+		case 7:
+			r.retry = 0;
+			if (ai_region_has_presence(r.partner, r.player)) r.timer06 = 110;
+			else r.timer06 = ai_region_has_presence(r.id, r.player) ? 110 : 100;
+			break;
+		case 8: case 9:
+			r.timer06 = ai.campaign ? 0x32 : 0xa0;
+			break;
+		default:
+			r.timer06 = 10;
+			break;
+		}
+	}
+
+	// 0x43A010 guard_unit_region(player, unit).
+	void ai_region_guard_unit(int player, const unit_t* u) {
+		int id = ai_region_id_at(u->sprite->position);
+		if (id < 0) return;
+		auto& ai = st.ai_players[player];
+		auto& r = ai_regions_for(player)[id];
+		if (r.state == 0 || r.state == 4) {
+			ai_region_set_state(r, 5);
+			r.flags |= 0x01;
+			if (!ai.campaign) r.flags |= 0x40;
+			for (int p = 0; p != 8; ++p) {
+				if (st.ai_players[p].campaign || st.alliances[p][player] == 0) continue;
+				auto& o = ai_regions_for(p)[id];
+				if (o.state == 0) ai_region_set_state(o, 4);
+			}
+		}
+		// A hatchery/lair/hive under construction or morphing counts as finished (0x45CD00).
+		bool completed = u_completed(u);
+		int type = (int)u->unit_type->id;
+		if (!completed) {
+			if (type == 0x85 || type == 0x84) completed = true;
+			else if (type == 0x83 && !u->build_queue.empty()) {
+				int q = (int)u->build_queue.front()->id;
+				completed = q == 0x85 || q == 0x84 || q == 0x89 || q == 0x90 || q == 0x92;
+			}
+		}
+		bool town = completed && u_grounded_building(u) && ut_resource_depot(u);
+		if (!town) {
+			race_t race = st.players[player].race;
+			int town_type = race == race_t::terran ? 0x6a : race == race_t::zerg ? 0x83 : 0x9a;
+			town = type == town_type;
+		}
+		if (!town) return;
+		if (ai.campaign) {
+			r.def_ground = r.def_air = (uint16_t)(ai.region_default * 6);
+			ai_region_set_state(r, 6);
+			r.countdown = 0x2d;
+		} else {
+			ai_region_set_state(r, 6);
+			r.flags |= 0x40;
+			r.def_ground = 1500;
+			r.def_air = 1000;
+			r.countdown = 0x2d;
+		}
+	}
+
+	// 0x433EB1-0x433F32: a building (or larva/egg/overlord) the AI registers with a town is
+	// guarded; a campaign AI guards only grounded buildings except the ids listed. INFERENCE:
+	// we have no AI town objects, so this runs at unit creation and at start_town.
+	void ai_region_register_unit(const unit_t* u) {
+		int owner = u->owner;
+		if (owner < 0 || owner >= 8) return;
+		auto& ai = st.ai_players[owner];
+		if (!ai.active || st.players[owner].controller != player_t::controller_computer_game) return;
+		if (ut_worker(u)) return;
+		int type = (int)u->unit_type->id;
+		if (ut_building(u) ? type == 0xbc : !(type == 0x23 || type == 0x24 || type == 0x2a)) return;
+		if (ai.campaign) {
+			if (!u_grounded_building(u)) return;
+			if (type == 0x7c || type == 0x7d || type == 0x8f || type == 0x90 || type == 0x92 || type == 0x9c || type == 0xa2) return;
+		}
+		ai_region_guard_unit(owner, u);
+	}
+
+	void ai_region_register_all(int owner) {
+		for (unit_t* u : ptr(st.player_units[owner])) ai_region_register_unit(u);
+	}
+
+	// 0x45C699 guard_all
+	void ai_region_guard_all(int player) {
+		for (unit_t* u : ptr(st.player_units[player])) ai_region_guard_unit(player, u);
+	}
+
+	// 0x439F50 help_iftrouble: regions active for the player but idle for a mutual ally -> 4.
+	void ai_region_help_iftrouble(int player) {
+		size_t n = game_st.regions.regions.size();
+		auto& mine = ai_regions_for(player);
+		for (int q = 0; q != 8; ++q) {
+			if (st.alliances[player][q] == 0 || st.alliances[q][player] == 0 || n <= 1) continue;
+			auto& theirs = ai_regions_for(q);
+			for (size_t i = 1; i != n; ++i) {
+				if (mine[i].state != 0 && theirs[i].state == 0) ai_region_set_state(theirs[i], 4);
+			}
+		}
+	}
+
+	// 0x4396F0 value_area: the region at the script's location -> 5 (if lower), defence >= 200.
+	void ai_region_value_area(int player, xy pos) {
+		int id = ai_region_id_at(pos);
+		if (id < 0) return;
+		auto& r = ai_regions_for(player)[id];
+		if (r.state >= 5) return;
+		ai_region_set_state(r, 5);
+		if (r.def_ground < 200) r.def_ground = 200;
+		if (r.def_air < 200) r.def_air = 200;
+	}
+
+	// 0x439660 clear_combatdata: regions whose centre lies in the (inclusive) rect -> 0.
+	void ai_region_clear_area(int player, const rect& area) {
+		auto& recs = ai_regions_for(player);
+		for (size_t i = 1; i < recs.size(); ++i) {
+			auto& c = game_st.regions.regions[i].center;
+			int cx = (int)c.x.integer_part(), cy = (int)c.y.integer_part();
+			if (cx < area.from.x || cx > area.to.x || cy < area.from.y || cy > area.to.y) continue;
+			ai_region_set_state(recs[i], 0);
+		}
+	}
+
+	// 0x4393E0 implode: state <= 3 regions with at most one neighbour of state <= 3 -> 4.
+	// INFERENCE: path +0x0C/+0x07/+0x21 = walkable neighbours first, non-walkable trailing.
+	void ai_region_implode(int player) {
+		auto& recs = ai_regions_for(player);
+		for (size_t i = 1; i < recs.size(); ++i) {
+			if (recs[i].state > 3) continue;
+			int low = 0;
+			for (auto* nr : game_st.regions.regions[recs[i].id].walkable_neighbors) {
+				if (recs[nr->index].state <= 3 && ++low > 1) break;
+			}
+			if (low <= 1) ai_region_set_state(recs[i], 4);
+		}
+	}
+
+	// 0x439C00 (opcode 0x10): regions next to state > 3 ones become 4. Second pass only
+	// looks at small regions (path +0x04 <= 10; INFERENCE: that word is the tile count).
+	void ai_region_capt_expand(int player) {
+		auto& recs = ai_regions_for(player);
+		bool campaign = st.ai_players[player].campaign;
+		a_vector<uint8_t> mark(recs.size());
+		for (int pass = 0; pass != 2; ++pass) {
+			std::fill(mark.begin(), mark.end(), (uint8_t)0);
+			for (size_t i = 1; i < recs.size(); ++i) {
+				auto& pr = game_st.regions.regions[i];
+				if (pass == 1 && pr.tile_count > 10) continue;
+				auto& r = recs[i];
+				r.flags &= ~0x01;
+				if (campaign) r.flags &= ~0x40;
+				if (r.state <= 3) continue;
+				for (auto* nr : pr.walkable_neighbors) mark[nr->index] = 1;
+			}
+			for (size_t i = 1; i < recs.size(); ++i) {
+				if (!mark[i] || recs[i].state != 0) continue;
+				ai_region_set_state(recs[i], 4);
+				recs[i].flags |= 0x01;
+				if (campaign) recs[i].flags |= 0x40;
+			}
+		}
+	}
+
+	// 0x436980: decay of a defence value (melee -300, campaign -13/-6/-2 by magnitude).
+	static void ai_region_decay(uint16_t& v, bool melee) {
+		if (melee) v = v > 300 ? (uint16_t)(v - 300) : 0;
+		else if (v > 1000) v -= 13;
+		else if (v > 200) v -= 6;
+		else if (v > 2) v -= 2;
+		else v = 0;
+	}
+
+	// --- P2: strength bookkeeping, enemy search, guard response, attack reaction ----------
+	// Unit words +0x138/+0x13A are u->air_strength / u->ground_strength (tables 0x6BB210 =
+	// unit_air_strength, 0x6BB5A0 = unit_ground_strength). Region +0x10/+0x14 hold ground
+	// strength, +0x12/+0x16 air; +0x0C/+0x1A are ground, +0x0E/+0x18 air.
+	static_assert((int)Orders::ComputerAI == 0x9c && (int)Orders::AtkMoveEP == 0x9d && (int)Orders::HarassMove == 0x9e, "order ids");
+
+	bool ai_region_computer(int p) const {
+		return p >= 0 && p < 8 && st.players[p].controller == player_t::controller_computer_game;
+	}
+	bool ai_region_any_computer() const {
+		for (int p = 0; p != 8; ++p) if (ai_region_computer(p)) return true;
+		return false;
+	}
+	int ai_unit_owner(const unit_t* u) const { return u->owner == 11 ? (int)u->sprite->owner : (int)u->owner; }
+	unit_t* ai_region_unit(uint16_t ref) const { return ref ? get_unit(unit_id(ref)) : nullptr; }
+	uint16_t ai_region_ref(const unit_t* u) const { return u ? (uint16_t)get_unit_id(u).raw_value : (uint16_t)0; }
+	static bool ai_region_critter_id(int id) { return id == 0x59 || id == 0x5a || id == 0x5d || id == 0x5e || id == 0x5f || id == 0x60; }
+
+	// 0x430B50: units whose position lies in the region.
+	template<typename F>
+	void ai_region_each_unit(int region, F&& f) const {
+		for (unit_t* u : find_units_noexpand(game_st.regions.regions[region].area)) {
+			if (ai_region_id_at(u->sprite->position) != region) continue;
+			f(u);
+		}
+	}
+
+	// 0x438C20: one unit's strength into every computer enemy's record of its region.
+	void ai_region_add_enemy(const unit_t* u) {
+		unsigned s = std::max((unsigned)(uint16_t)u->air_strength, (unsigned)(uint16_t)u->ground_strength);
+		if (!s) return;
+		int rid = ai_region_id_at(u->sprite->position);
+		if (rid < 0) return;
+		int uo = ai_unit_owner(u);
+		for (int p = 0; p != 8; ++p) {
+			if (!ai_region_computer(p) || (int)u->owner == p || st.alliances[p][uo] != 0) continue;
+			auto& r = ai_regions_for(p)[rid];
+			uint16_t& w = u_flying(u) ? r.enemy_air_str : r.enemy_gnd_str;
+			w = (uint16_t)(w + s);
+		}
+	}
+
+	// 0x43A250: once per full sweep (the cursor is read after the driver advanced it).
+	void ai_region_sweep_reset() {
+		if (st.ai_region_cursor_player != 0 || !ai_region_any_computer()) return;
+		for (int p = 0; p != 8; ++p) {
+			auto& recs = st.ai_regions[p];
+			for (size_t i = 1; i < recs.size(); ++i) recs[i].enemy_air_str = recs[i].enemy_gnd_str = 0;
+		}
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			ai_region_add_enemy(u);
+		}
+	}
+
+	// 0x43A390
+	void ai_region_update_strength(state::ai_region_t& r) {
+		auto& ai = st.ai_players[r.player];
+		r.str_a = r.str_b = r.tot_a = r.tot_b = 0;
+		for (uint16_t ref : r.guards) {
+			unit_t* u = ai_region_unit(ref);
+			if (!u || u_in_bunker(u)) continue;
+			uint16_t ga = (uint16_t)u->ground_strength, aa = (uint16_t)u->air_strength;
+			r.tot_b = (uint16_t)(r.tot_b + aa);
+			r.tot_a = (uint16_t)(r.tot_a + ga);
+			if (ai_region_id_at(u->sprite->position) == r.id) {
+				r.str_b = (uint16_t)(r.str_b + aa);
+				r.str_a = (uint16_t)(r.str_a + ga);
+			}
+		}
+		if (ai.campaign) {
+			auto& c = game_st.regions.regions[r.id].center;
+			int cx = (int)c.x.integer_part(), cy = (int)c.y.integer_part();
+			rect area{xy(cx - 0x100, cy - 0x100), xy(cx + 0x100, cy + 0x100)};
+			for (unit_t* u : find_units_noexpand(area)) { // callback 0x438F60
+				if (u_in_bunker(u) || (int)u->owner != r.player || ai_region_id_at(u->sprite->position) != r.id) continue;
+				uint16_t ga = (uint16_t)u->ground_strength, aa = (uint16_t)u->air_strength;
+				r.tot_b = (uint16_t)(r.tot_b + aa); r.str_b = (uint16_t)(r.str_b + aa);
+				r.tot_a = (uint16_t)(r.tot_a + ga); r.str_a = (uint16_t)(r.str_a + ga);
+			}
+		}
+		uint32_t t = r.enemy_air_str;
+		if (!ai.campaign) t += t >> 1;
+		if (t > r.def_air) r.def_air = (uint16_t)t;
+		t = r.enemy_gnd_str;
+		if (!ai.campaign) t += t >> 1;
+		if (t > r.def_ground) r.def_ground = (uint16_t)t;
+		uint16_t cap = (uint16_t)ai.max_force; // +0x690104, opcode 0x2e
+		if (cap) {
+			if (r.def_air > cap) r.def_air = cap;
+			if (r.def_ground > cap) r.def_ground = cap;
+		}
+	}
+
+	// 0x431550
+	bool ai_region_target_ok(int p, const unit_t* u) const {
+		if (st.alliances[p][ai_unit_owner(u)] != 0 && !ai_region_critter_id((int)u->unit_type->id)) return false;
+		if (u_invincible(u)) return false;
+		if ((u_requires_detector(u) || u_cloaked(u)) && !(u->detected_flags & (1u << p))) return false;
+		if (u_hallucination(u) && visible_hp_plus_shields(u) < max_visible_hp_plus_shields(u)) return false;
+		return true;
+	}
+
+	// 0x4315e0 (type table at 0x431670, handlers 0x431654)
+	int ai_region_adjust(const unit_t* u, int v, int flag) const {
+		static const uint8_t cls[0x54] = {
+			0,1,6,6,6,6,6,6,6,6,2,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,6,3,6,6,6,4,6,6,6,6,6,6,6,2,6,6,6,6,6,6,6,6,6,6,6,6,6,6,2,6,6,6,6,6,6,6,6,6,6,6,2,6,6,6,6,6,6,6,6,6,6,6,6,6,6,5 };
+		int t = (int)u->unit_type->id;
+		if (t < 1 || t > 0x54) return v;
+		switch (cls[t - 1]) {
+		case 0: { int o = (int)u->order_type->id; return (o >= 0x7b && o <= 0x81) ? 1000 : v; }
+		case 1: return v + (int)(uint8_t)u->vulture.spider_mine_count * 100;
+		case 2: return v + (int)unit_space_occupied(u) * 100;
+		case 3: return v + (int)((unsigned)v >> 2);
+		case 4: return v + (flag ? game_st.unit_ground_strength[UnitTypes::Terran_Marine] : game_st.unit_air_strength[UnitTypes::Terran_Marine]);
+		case 5: return v + 0x32;
+		default: return v;
+		}
+	}
+
+	// 0x431730: flag 0 reads the air table (0x6BB210), flag 1 the ground table (0x6BB5A0).
+	int ai_region_score(const unit_t* u, int flag) const {
+		int type = (int)u->unit_type->id;
+		if (type == 0x23 || type == 0x24 || type == 0x3b || type == 0x61) return 0;
+		if (u_hallucination(u) && visible_hp_plus_shields(u) < max_visible_hp_plus_shields(u)) return 0;
+		if (ai_region_critter_id(type)) return 1;
+		int v = flag ? game_st.unit_ground_strength[u->unit_type->id] : game_st.unit_air_strength[u->unit_type->id];
+		if (type == 0x7d) v = (int)unit_space_occupied(u) * (flag ? game_st.unit_ground_strength[UnitTypes::Terran_Marine] : game_st.unit_air_strength[UnitTypes::Terran_Marine]);
+		if (ut_has_energy(u) && !u_hallucination(u)) v += u->energy.integer_part() / 2;
+		v = ai_region_adjust(u, v, flag);
+		int hp = visible_hp_plus_shields(u);
+		if (hp == 0) hp = 1;
+		unsigned r = ((unsigned)v << 7) / (unsigned)hp;
+		if (r) return (int)r;
+		return u_can_move(u) ? 2 : 1;
+	}
+
+	// 0x431990 with no unit: best-scoring target of the region (first maximum wins).
+	unit_t* ai_region_find_target(int p, int region, int flag) const {
+		bool campaign = st.ai_players[p].campaign;
+		unit_t* best = nullptr;
+		int best_score = -1;
+		ai_region_each_unit(region, [&](unit_t* u) {
+			if (!ai_region_target_ok(p, u)) return;
+			if (campaign && ai_region_critter_id((int)u->unit_type->id)) return;
+			int s = ai_region_score(u, flag);
+			if (s > best_score) { best_score = s; best = u; }
+		});
+		return best;
+	}
+
+	// 0x437E00
+	bool ai_region_enemy_present(const state::ai_region_t& r) const {
+		unit_t* g = ai_region_unit(r.enemy_ground);
+		if (g && !ai_region_critter_id((int)g->unit_type->id)) return true;
+		unit_t* a = ai_region_unit(r.enemy_air);
+		return a && !ai_region_critter_id((int)a->unit_type->id);
+	}
+
+	// 0x476730 with its argument set. INFERENCE: an AI-controlled Arbiter never attacks (0x476820).
+	bool ai_region_can_attack(const unit_t* u, const unit_t* t) const {
+		if ((int)u->unit_type->id == 0x47 && ai_region_computer(u->owner)) return false;
+		return unit_can_attack_target(u, t);
+	}
+
+	// 0x476870. INFERENCE: min-range check 0x430F10 and range test 0x4763D0 as plain distances.
+	bool ai_region_target_in_range(const unit_t* u, const unit_t* target) const {
+		if (!target) return true;
+		const unit_t* wu = unit_attacking_unit(u);
+		const weapon_type_t* w = u_flying(target) ? unit_air_weapon(wu) : unit_ground_weapon(wu);
+		if (!w) return false;
+		int d = units_distance(unit_main_unit(u), target);
+		if (w->min_range && d <= w->min_range) return false;
+		return d <= weapon_max_range(wu, w);
+	}
+
+	// 0x4371D0 (assignment is ai_region_assign below).
+	void ai_region_guard_unlink(state::ai_region_t& r, uint16_t ref, const unit_t* u) {
+		for (size_t i = 0; i != r.guards.size(); ++i) {
+			if (r.guards[i] != ref) continue;
+			r.guards.erase(r.guards.begin() + i);
+			if (u && !u_flying(u)) --r.w0a;
+			return;
+		}
+	}
+	state::ai_region_t* ai_region_guard_of(const unit_t* u) {
+		if (u->owner >= 8) return nullptr;
+		uint16_t ref = ai_region_ref(u);
+		for (auto& r : st.ai_regions[u->owner]) {
+			for (uint16_t g : r.guards) if (g == ref) return &r;
+		}
+		return nullptr;
+	}
+
+	// 0x43C980 for order 0x9C. Burrowed units (0x4E97C0 path) are not ported.
+	void ai_region_order_computer(unit_t* u) {
+		if (u_burrowed(u)) return;
+		if (u->order_target.unit) return;
+		set_unit_order(u, get_order_type(Orders::ComputerAI));
+	}
+
+	// 0x43CC40
+	void ai_region_find_enemies(state::ai_region_t& r) {
+		unit_t* g = ai_region_find_target(r.player, r.id, 0);
+		r.enemy_ground = ai_region_ref(g);
+		unit_t* a = ai_region_find_target(r.player, r.id, 1);
+		r.enemy_air = ai_region_ref(a);
+		if (!a && !g) return;
+		a_vector<uint16_t> guards = r.guards;
+		for (uint16_t ref : guards) {
+			unit_t* u = ai_region_unit(ref);
+			if (!u || ut_building(u)) continue;
+			if (u->status_flags & (unit_t::status_flag_order_not_interruptible | unit_t::status_flag_iscript_nobrk)) continue;
+			unit_t* tgt = u->order_target.unit;
+			if (tgt == a || tgt == g) continue;
+			int o = (int)u->order_type->id;
+			if (o == 0x0e || o == 0x9d || o == 0x9e) continue;
+			if (unit_provides_space(u)) continue;
+			if (!((a && ai_region_can_attack(u, a)) || (g && ai_region_can_attack(u, g)))) continue;
+			ai_region_order_computer(u);
+		}
+	}
+
+	// 0x432AD0 for the region or any neighbour (0x438EF0). INFERENCE: path +0x06 counts all neighbours.
+	bool ai_region_near_presence(int region, int player) const {
+		if (ai_region_has_presence(region, player)) return true;
+		auto& rg = game_st.regions.regions[region];
+		for (auto* n : rg.walkable_neighbors) if (ai_region_has_presence((int)n->index, player)) return true;
+		for (auto* n : rg.non_walkable_neighbors) if (ai_region_has_presence((int)n->index, player)) return true;
+		return false;
+	}
+
+	// 0x43DE40: below strength -> state 3 (0 for some states) and the guards are re-homed
+	// into the region they stand in (each gets the move order of 0x43DA20).
+	bool ai_region_under_strength(state::ai_region_t& r) {
+		bool campaign = st.ai_players[r.player].campaign;
+		if (r.str_b >= r.def_air && r.str_a >= r.def_ground) return false;
+		if (!campaign && !r.guards.empty()) {
+			unit_t* g = ai_region_unit(r.guards.front());
+			if (g) {
+				int t = (int)g->unit_type->id;
+				if (t == 0x20 || t == 0x25) return false;
+			}
+		}
+		int ns = 3;
+		if (campaign && ai_region_near_presence(r.id, r.player)) ns = 0;
+		if (r.state == 8 || r.state == 9 || r.state == 1 || r.state == 2) ns = 0;
+		ai_region_set_state(r, ns);
+		a_vector<uint16_t> guards = r.guards;
+		for (uint16_t ref : guards) {
+			unit_t* u = ai_region_unit(ref);
+			if (!u) { ai_region_guard_unlink(r, ref, nullptr); continue; }
+			int rid = ai_region_id_at(u->sprite->position);
+			ai_region_guard_unlink(r, ref, u);
+			if (rid >= 0) ai_region_assign(&ai_regions_for(r.player)[rid], u, 1);
+		}
+		return true;
+	}
+
+	// 0x43E4D0. The melee branch raises the value its address test selects (as read at 0x43E509).
+	void ai_region_state6(state::ai_region_t& r) {
+		bool campaign = st.ai_players[r.player].campaign;
+		ai_region_update_strength(r);
+		ai_region_find_enemies(r);
+		if (r.countdown) return;
+		if (!campaign) {
+			if (game_st.regions.regions[r.id].flags == 0x1ffd) { if (r.def_ground < 1000) r.def_ground = 1000; }
+			else if (r.def_air < 1000) r.def_air = 1000;
+		}
+		if (r.enemy_ground || r.enemy_air) {
+			if (!ai_region_has_presence(r.id, r.player)) ai_region_under_strength(r);
+			return;
+		}
+		if (!campaign || ai_region_has_presence(r.id, r.player)) ai_region_set_state(r, 5);
+		else ai_region_set_state(r, 0);
+	}
+
+	// 0x439D60: unit removal.
+	void ai_region_unit_removed(unit_t* u, bool kill = true) {
+		if (!ai_region_any_computer()) return;
+		uint16_t ref = ai_region_ref(u);
+		if (kill) {
+			for (size_t i = st.ai_slots.size(); i-- > 0;) {
+				if (st.ai_slots[i].unit == ref) st.ai_slots.erase(st.ai_slots.begin() + i);
+			}
+		}
+		int uo = ai_unit_owner(u);
+		int rid = ai_region_id_at(u->sprite->position);
+		for (int p = 0; p != 8; ++p) {
+			if (!ai_region_computer(p)) continue;
+			auto& recs = st.ai_regions[p];
+			if (recs.empty()) continue;
+			for (size_t i = 1; i < recs.size(); ++i) {
+				auto& r = recs[i];
+				if (r.enemy_ground == ref) r.enemy_ground = 0;
+				if (r.enemy_air == ref) r.enemy_air = 0;
+				if (r.unit24 == ref) r.unit24 = 0;
+				if (r.list28 == ref) r.list28 = 0;
+			}
+			if (st.alliances[p][uo] != 0 || rid < 0) continue;
+			auto& r = recs[rid];
+			unsigned ta = (unsigned)game_st.unit_air_strength[u->unit_type->id];
+			unsigned tg = (unsigned)game_st.unit_ground_strength[u->unit_type->id];
+			r.def_air = ta < r.def_air ? (uint16_t)(r.def_air - ta) : (uint16_t)0;
+			r.def_ground = tg < r.def_ground ? (uint16_t)(r.def_ground - tg) : (uint16_t)0;
+		}
+		auto* rec = ai_region_guard_of(u);
+		if (!rec) return;
+		// state 8 also edits the attack-force wanted list (0x447040): P4
+		if (kill && rec->state != 8 && rec->state != 0 && rec->state != 1 && rec->state != 9 && rec->state != 2) {
+			int cur = ai_region_id_at(u->sprite->position);
+			if (cur != rec->id && !ai_region_has_presence(rec->id, rec->player)) ai_region_set_state(*rec, 3);
+		}
+		ai_region_guard_unlink(*rec, ref, u);
+	}
+
+	// 0x436E70 (first form, argument 0): the unit guards a region in state 1, 2, 8 or 9.
+	bool ai_region_guard_busy(const unit_t* u) {
+		auto* g = ai_region_guard_of(u);
+		return g && (g->state == 1 || g->state == 8 || g->state == 9 || g->state == 2);
+	}
+
+	// 0x431D00 (flying) / 0x4318E0 (ground): fresh enemy strength of the region.
+	uint32_t ai_region_fresh_sum(int region, int p, bool flying) const {
+		uint32_t sum = 0;
+		ai_region_each_unit(region, [&](unit_t* u) {
+			if (u_flying(u) != flying || st.alliances[p][ai_unit_owner(u)] != 0) return;
+			sum += (uint32_t)std::max(get_unit_strength(u, false), get_unit_strength(u, true));
+		});
+		return sum;
+	}
+
+	// 0x43ADA0: nearby own units react to the attack. INFERENCE: BW tests the town position of a
+	// type-1 control block; a building's own position stands in for it.
+	void ai_region_alert_neighbours(unit_t* victim, unit_t* A, bool guard_only) {
+		bool campaign = st.ai_players[victim->owner].campaign;
+		int R = ut_building(victim) ? (campaign ? 0x120 : 0x240) : (campaign ? 0x60 : 0x120);
+		xy p = victim->sprite->position;
+		rect bb{xy(p.x - R, p.y - R), xy(p.x + R, p.y + R)};
+		for (unit_t* n : find_units_noexpand(bb)) {
+			if (n == victim || n->owner != victim->owner) continue;
+			if (ut_worker(n) && !ut_worker(A)) continue;
+			if ((int)n->unit_type->id == 0x47) continue;
+			if (!ai_region_can_attack(n, A)) {
+				if (!ai_region_can_attack(A, n)) continue;
+				if (u_burrowed(n)) continue;
+			}
+			if (guard_only) {
+				if (!ai_region_guard_busy(n)) continue;
+				ai_region_unit_attacked(n, A, false, true);
+			}
+			if (ut_building(n) && !ai_region_guard_of(n)) {
+				const unit_t* base = n->subunit && ut_turret(n->subunit) ? n->subunit : n;
+				const weapon_type_t* w = u_flying(A) ? unit_air_weapon(base) : unit_ground_weapon(base);
+				if (!w) continue;
+				int dist = xy_length(n->sprite->position - A->sprite->position);
+				if (dist > weapon_max_range(base, w) + 0xc0) continue;
+			}
+			ai_region_unit_attacked(n, A, false, true);
+		}
+	}
+
+	// 0x43F320, region half only (up to the flag at 0x43F655). Not ported: the victim's own
+	// micro after it (0x43B970/0x43C230 cloak and burrow, 0x43DB50 flee, 0x43E400, 0x477160).
+	// INFERENCE: every computer-owned unit carries an AI control block; a building is type 1.
+	void ai_region_unit_attacked(unit_t* victim, unit_t* attacker, bool direct, bool alert) {
+		int owner = victim->owner;
+		if (owner >= 8 || !ai_region_computer(owner) || !attacker) return;
+		auto& ai = st.ai_players[owner];
+		if (ut_building(victim)) {
+			ai.last_attacked_frame = (uint32_t)trigger_elapsed_seconds();
+			if (direct && !ut_worker(attacker) && !unit_dying(victim) && !u_completed(victim) &&
+			    visible_hp_plus_shields(victim) < max_visible_hp_plus_shields(victim) / 4) {
+				cancel_building_unit(victim);
+				return;
+			}
+		}
+		unit_t* A = attacker;
+		if ((int)A->unit_type->id == 0x49 && A->fighter.parent) {
+			unit_t* par = A->fighter.parent;
+			if (ai_region_target_in_range(victim, par) || u_can_move(victim)) A = par;
+		}
+		if (u_in_bunker(A)) { A = A->connected_unit; if (!A) return; }
+		if (u_passively_cloaked(A) && !u_burrowed(A)) { // 0x4410C0 with type 0x47
+			A = find_nearest_unit(victim, map_bounds(), [&](unit_t* t) {
+				return (int)t->unit_type->id == 0x47 && st.alliances[victim->owner][ai_unit_owner(t)] == 0;
+			});
+			if (!A) return;
+		}
+		auto* grec = ai_region_guard_of(victim);
+		if (grec && grec->state == 1 && ut_building(victim)) ai_region_set_state(*grec, 2);
+		bool busy = ai_region_guard_busy(victim);
+		bool skip = false;
+		if (direct && unit_provides_space(victim) && u_can_move(victim)) {
+			for (unit_t* nu : loaded_units(victim)) { (void)nu; return; } // BW issues order 0x6F here
+			if (ai.campaign) skip = true;
+		}
+		int vid = ai_region_id_at(victim->sprite->position);
+		if (vid < 0) return;
+		auto& recs = ai_regions_for(owner);
+		auto& rv = recs[vid];
+		if (!skip) {
+			if (!alert) ai_region_alert_neighbours(victim, A, busy);
+			if (!busy) {
+				bool has_ctrl_effect = !ai_region_guard_busy(victim) && !(!grec && ut_building(victim) && ai.campaign);
+				int aid = ai_region_id_at(A->sprite->position);
+				if (aid >= 0) {
+					auto& ra = recs[aid];
+					if (has_ctrl_effect) {
+						if (rv.state == 5 || rv.state == 4) ai_region_set_state(rv, 6);
+						if (rv.state != 0 && ra.state == 0 && trigger_elapsed_seconds() > 0x3c) ai_region_set_state(ra, 5); // 60 seconds, 0x43F5EF
+					}
+					if (!alert) {
+						ra.enemy_air_str = (uint16_t)ai_region_fresh_sum(ra.id, owner, true);
+						ra.enemy_gnd_str = (uint16_t)ai_region_fresh_sum(ra.id, owner, false);
+						if (ra.def_air > rv.def_air) rv.def_air = ra.def_air;
+						if (ra.def_ground > rv.def_ground) rv.def_ground = ra.def_ground;
+					}
+				}
+			}
+		}
+		rv.flags |= 0x20;
+	}
+
+	// 0x43FCF0 (pass = [0x6957AC]) and 0x43FE50.
+	void ai_region_alert_cb(unit_t* cand, unit_t* hit, int pass) {
+		if (!ai_region_computer(cand->owner)) return;
+		if (!u_flying(cand)) {
+			if (pass != 0 || u_cannot_attack(hit)) return;
+		}
+		if (st.alliances[cand->owner][ai_unit_owner(hit)] != 0) return;
+		if (cand->auto_target_unit) return;
+		if (!ai_region_can_attack(cand, hit)) return;
+		if (!u_can_move(cand) && !ai_region_target_in_range(cand, hit)) return;
+		ai_region_unit_attacked(cand, hit, false, true);
+	}
+	void ai_region_alert_area(unit_t* hit, int passes) {
+		xy p = hit->sprite->position;
+		for (int pass = 0; pass != passes; ++pass) {
+			int R = pass ? 0x500 : 0x280;
+			rect bb{xy(p.x - R, p.y - R), xy(p.x + R, p.y + R)};
+			for (unit_t* n : find_units_noexpand(bb)) ai_region_alert_cb(n, hit, pass);
+		}
+	}
+	// 0x43FF00 after its timer test (the caller owns main_order_timer).
+	void ai_region_alert_disabled(unit_t* u) {
+		if (!ai_region_any_computer()) return;
+		if (u->lockdown_timer || u->maelstrom_timer || u_cannot_attack(u)) ai_region_alert_area(u, 1);
+	}
+	// 0x43FF90, every 9th frame per unit.
+	void ai_region_alert_periodic(unit_t* u) {
+		if (u->acid_spore_count >= 4) { if (ai_region_any_computer()) ai_region_alert_area(u, 2); return; }
+		if (!st.ai_alert_carrier && (int)u->unit_type->id == 0x49 && u->fighter.parent) {
+			if (ai_region_any_computer()) ai_region_alert_area(u->fighter.parent, 2);
+			st.ai_alert_carrier = true;
+		}
+	}
+
+	// --- P3: guard assignment, guard move, region transfers ---------------------------------
+	// A guard is a unit in a region's guards list (1.16.1: unit+0x134 control block of type 4).
+	// Control blocks of types 1-3 (town units) have no counterpart in this engine.
+
+	// 0x437000: units that keep their order when sent to a state 1 / 8 / 9 region.
+	static bool ai_region_caster(const unit_t* u) {
+		int t = (int)u->unit_type->id;
+		return t == 9 || t == 45 || t == 46 || t == 67;
+	}
+	// 0x4369F0
+	static bool ai_region_attack_state(const state::ai_region_t& r) { return r.state == 8 || r.state == 9; }
+
+	// Path record +0x0C list, +0x07 entries minus the +0x21 trailing one (INFERENCE: region 0
+	// swapped to the back of the non-walkable list, see the region builder).
+	template<typename F>
+	bool ai_region_any_neighbor(const regions_t::region& rg, F&& f) const {
+		for (auto* n : rg.walkable_neighbors) if (f((int)n->index)) return true;
+		size_t cnt = rg.non_walkable_neighbors.size();
+		if (cnt && rg.non_walkable_neighbors.back() == &game_st.regions.regions.front()) --cnt;
+		for (size_t i = 0; i != cnt; ++i) if (f((int)rg.non_walkable_neighbors[i]->index)) return true;
+		return false;
+	}
+
+	// 0x437070: flood fill over walkable neighbours; a region holding a visible enemy is
+	// reached (2) but not expanded.
+	void ai_region_reach_fill(int p, int src) {
+		auto& row = st.ai_reach[p];
+		size_t n = game_st.regions.regions.size();
+		row.assign(n, 0);
+		st.ai_reach_frame[p] = (uint32_t)trigger_elapsed_seconds();
+		st.ai_reach_src[p] = (uint32_t)src;
+		row[src] = 1;
+		auto& recs = ai_regions_for(p);
+		bool changed;
+		do {
+			changed = false;
+			for (size_t i = 1; i < n; ++i) {
+				if (row[i] != 1) continue;
+				row[i] = 2;
+				for (auto* nb : game_st.regions.regions[i].walkable_neighbors) {
+					size_t j = nb->index;
+					if (row[j]) continue;
+					row[j] = (recs[j].enemy_ground || recs[j].enemy_air) ? 2 : 1;
+					changed = true;
+				}
+			}
+		} while (changed);
+	}
+
+	// 0x437E70 (0x437180: adjacent; 0x475840 -> the ground weapon of the first enemy).
+	bool ai_region_reach(int p, int src, int dst) {
+		if (p >= 8 || src == dst) return true;
+		auto& rgs = game_st.regions.regions;
+		if (rgs[src].group_index != rgs[dst].group_index) return false;
+		if (ai_region_any_neighbor(rgs[src], [&](int n) { return n == dst; })) return true;
+		auto& recs = ai_regions_for(p);
+		if (unit_t* e = ai_region_unit(recs[src].enemy_ground)) {
+			const weapon_type_t* w = e->unit_type->ground_weapon;
+			if (!w && e->subunit) w = e->subunit->unit_type->ground_weapon;
+			if (w) return true;
+		}
+		if (!((uint32_t)trigger_elapsed_seconds() < st.ai_reach_frame[p] + 10 && st.ai_reach_src[p] == (uint32_t)src)) ai_region_reach_fill(p, src);
+		auto& row = st.ai_reach[p];
+		return (size_t)dst < row.size() && row[dst] == 2;
+	}
+
+	// 0x443FB0: no intermediate region of the path between the two is in state 3, holds an
+	// enemy or was attacked. The path is the engine's region path (0x4E1D90).
+	bool ai_region_path_clear(int p, int a, int b) {
+		if (a == b) return true;
+		auto& rgs = game_st.regions.regions;
+		if (rgs[a].group_index != rgs[b].group_index) return true;
+		pathfinder pf;
+		pf.source_region = &rgs[a];
+		pf.destination_region = &rgs[b];
+		pf.source = xy((int)rgs[a].center.x.integer_part(), (int)rgs[a].center.y.integer_part());
+		pf.destination = xy((int)rgs[b].center.x.integer_part(), (int)rgs[b].center.y.integer_part());
+		if (!pathfinder_find_long_path(pf)) return true;
+		size_t n = pf.long_path.size();
+		if (n <= 2) return true;
+		auto& recs = ai_regions_for(p);
+		for (size_t i = 1; i + 1 < n; ++i) {
+			auto& q = recs[pf.long_path[i]->index];
+			if (q.state == 3 || q.enemy_ground || q.enemy_air || (q.flags & 0x20)) return false;
+		}
+		return true;
+	}
+
+	// 0x442460 with callback 0x4412A0: an enemy within 0x200 that can hit the tank and has it in range.
+	bool ai_region_tank_threatened(const unit_t* tank) const {
+		xy p = tank->sprite->position;
+		rect bb{xy(p.x - 0x200, p.y - 0x200), xy(p.x + 0x200, p.y + 0x200)};
+		int owner = tank->owner;
+		for (unit_t* b : find_units_noexpand(bb)) {
+			if (b == tank) continue;
+			if (st.alliances[owner][ai_unit_owner(b)] != 0) continue;
+			if ((u_requires_detector(b) || u_cloaked(b)) && !(b->detected_flags & (1u << owner))) continue;
+			if (!ai_region_can_attack(b, tank)) continue;
+			if (ai_region_target_in_range(b, tank)) return true;
+		}
+		return false;
+	}
+
+	// 0x43D5D0: the guard's order to a point, scattered with the LCG (call source 0x38,
+	// three draws) when the target is reachable. Not ported: unloading a bunker unit
+	// (0x4E7F70) and the siege tank's own attack when enemies are near (0x477160/0x443080).
+	void ai_region_guard_move(state::ai_region_t& rec, unit_t* u, int order, int x, int y) {
+		if (ut_building(u) || !u_completed(u)) return;
+		int o = (int)u->order_type->id;
+		if (o == 0x6a || o == 0x96) return;
+		if (u_in_bunker(u)) return;
+		if (o == 0x62 || o == 6) return;
+		bool unsieged = false;
+		if ((int)u->unit_type->id == 0x1e) {
+			if (o == 0x63) return;
+			if (ai_region_tank_threatened(u)) return;
+			set_unit_order(u, get_order_type(Orders::Unsieging));
+			unsieged = true;
+		}
+		if (!ai_region_caster(u) && (rec.state == 1 || ai_region_attack_state(rec))) {
+			order = (int)u->unit_type->id == 0x22 ? 0xb1 : 0x9e;
+		}
+		if (u_loaded(u) && !u_in_bunker(u)) {
+			ai_region_order_computer(u);
+			return;
+		}
+		int dreg = ai_region_id_at(xy(x, y));
+		int sreg = ai_region_id_at(u->sprite->position);
+		if (dreg >= 0 && sreg >= 0 && ai_region_reach(u->owner, sreg, dreg)) {
+			auto& c = game_st.regions.regions[sreg].center;
+			int cx = (int)c.x.integer_part(), cy = (int)c.y.integer_part();
+			int ang = (int)direction_index(xy_direction(xy(x - cx, y - cy)));
+			ang += (lcg_rand(0x38) & 8) ? 0x40 : 0xc0;
+			if (ang >= 0x100) ang -= 0x100;
+			int r2 = lcg_rand(0x38) & 0x7f;
+			int px = (((int)direction_table[ang].x.raw_value * r2) >> 8) + x;
+			int py = (((int)direction_table[ang].y.raw_value * r2) >> 8) + y;
+			int ang2 = (int)direction_index(xy_direction(xy(px - cx, py - cy)));
+			int dist = xy_length(xy(px - cx, py - cy));
+			int len = dist + (lcg_rand(0x38) & 0x7f) - 0x40;
+			if (len < 0) len = 0;
+			int nx = (((int)direction_table[ang2].x.raw_value * len) >> 8) + cx;
+			int ny = (((int)direction_table[ang2].y.raw_value * len) >> 8) + cy;
+			if (nx >= 0 && nx < (int)game_st.map_width && ny >= 0 && ny < (int)game_st.map_height) {
+				if (get_region_at(xy(nx, ny))->group_index == get_region_at(xy(x, y))->group_index) { x = nx; y = ny; }
+			}
+		}
+		if (unsieged) {
+			if (!u->order_queue.empty()) return;
+			queue_order_back(u, get_order_type((Orders)order), xy(x, y));
+		} else {
+			set_unit_order(u, get_order_type((Orders)order), xy(x, y));
+		}
+	}
+
+	// 0x436F70 (campaign only): the slowest ground guard, else the slowest flying one, is
+	// kept in +0x24. Speed is unit +0x34 (flingy top speed).
+	void ai_region_nominate(state::ai_region_t& r) {
+		if (!st.ai_players[r.player].campaign) return;
+		unit_t* gnd = nullptr; unit_t* air = nullptr;
+		int gs = 0x5f5e0ff, as = 0x5f5e0ff;
+		if (unit_t* cur = ai_region_unit(r.unit24)) {
+			if (u_flying(cur)) { air = cur; as = (int)cur->flingy_top_speed.raw_value; }
+			else { gnd = cur; gs = (int)cur->flingy_top_speed.raw_value; }
+		}
+		for (uint16_t ref : r.guards) {
+			unit_t* u = ai_region_unit(ref);
+			if (!u) continue;
+			int sp = (int)u->flingy_top_speed.raw_value;
+			if (u_flying(u)) { if (sp < as) { as = sp; air = u; } }
+			else if (sp < gs) { gs = sp; gnd = u; }
+		}
+		r.unit24 = ai_region_ref(gnd ? gnd : air);
+	}
+
+	// 0x43DA20: the unit becomes a guard of `r` and is sent to its centre. A state 3 region
+	// takes the unit's own region instead unless `arg` is set. INFERENCE: the 1000-node
+	// control pool (0x6957E0) is shared with town units we do not have, so it is not capped.
+	void ai_region_assign(state::ai_region_t* r, unit_t* u, int arg) {
+		if (r->state == 3 && !arg) {
+			int id = ai_region_id_at(u->sprite->position);
+			if (id >= 0) r = &ai_regions_for(u->owner)[id];
+		}
+		r->guards.insert(r->guards.begin(), ai_region_ref(u));
+		if (!u_flying(u)) ++r->w0a;
+		auto& c = game_st.regions.regions[r->id].center;
+		int order = (int)u->unit_type->id == 0x22 ? 0xb1 : 0x9d;
+		ai_region_guard_move(*r, u, order, (int)c.x.integer_part(), (int)c.y.integer_part());
+		if (r->state == 8 || r->state == 9 || r->state == 1 || r->state == 2) ai_region_nominate(*r);
+	}
+
+	// 0x4A1E50: detach a guard (0x439D60 then the control block goes away).
+	void ai_region_release(unit_t* u, bool kill) { ai_region_unit_removed(u, kill); }
+
+	// The engine's own manager takes the unit (attack waves): BW's attack force pulls it out
+	// of the guard lists the same way.
+	void ai_region_unit_taken(unit_t* u) {
+		if (u->owner >= 8 || st.ai_regions[u->owner].empty()) return;
+		if (ai_region_guard_of(u)) ai_region_release(u, false);
+	}
+
+	// 0x4A2380 (opcode 0x26 move_dt): every Dark Templar becomes a guard of the region at the
+	// script position.
+	void ai_region_move_dt(int owner, xy pos) {
+		if (owner < 0 || owner >= 8) return;
+		int id = ai_region_id_at(pos);
+		if (id < 0) return;
+		for (unit_t* u : ptr(st.player_units[owner])) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			int t = (int)u->unit_type->id;
+			if (t != 0x4a && t != 0x3d) continue;
+			if (ai_region_guard_of(u)) ai_region_release(u, false);
+			ai_region_assign(&ai_regions_for(owner)[id], u, 1);
+		}
+	}
+
+	// INFERENCE: stands in for a type 1 control block (a town's idle unit): a trained military
+	// unit that is idle, not a garrison unit and not on an engine wave.
+	bool ai_region_pool_unit(const unit_t* u, int p) const {
+		if (u->owner != p || !u->sprite || !u_completed(u) || unit_dying(u)) return false;
+		if (ut_building(u) || ut_worker(u) || ut_hero(u) || u_loaded(u) || u_in_bunker(u)) return false;
+		int t = (int)u->unit_type->id;
+		if (t == 0x23 || t == 0x24 || t == 0x2a || t == 0x2c || t == 0x3e || t == 0x44 || t == 0x3f || t == 0x67 || t == 0xe || t == 0x54 || t == 0x49) return false;
+		if (u->index >= 1700) return false;
+		auto& ai = st.ai_players[p];
+		if (ai.garrison.test(u->index) || ai.wave.test(u->index)) return false;
+		auto oid = u->order_type->id;
+		return oid == Orders::Guard || oid == Orders::PlayerGuard || oid == Orders::Nothing || oid == Orders::ComputerAI;
+	}
+
+	// 0x43DDE0 over the +-0x100 square of the region centre: type 1 units standing in the
+	// region become its guards.
+	void ai_region_adopt_pool(state::ai_region_t& dst) {
+		auto& c = game_st.regions.regions[dst.id].center;
+		int cx = (int)c.x.integer_part(), cy = (int)c.y.integer_part();
+		rect bb{xy(cx - 0x100, cy - 0x100), xy(cx + 0x100, cy + 0x100)};
+		for (unit_t* u : find_units_noexpand(bb)) {
+			if (!ai_region_pool_unit(u, dst.player) || ai_region_guard_of(u)) continue;
+			if (ai_region_id_at(u->sprite->position) != dst.id) continue;
+			ai_region_assign(&dst, u, 1);
+		}
+	}
+
+	// 0x43E580: the guards of `src` move to `dst`.
+	void ai_region_move_list(state::ai_region_t& src, state::ai_region_t& dst, bool adopt, bool casters, bool bunker) {
+		if (!dst.list28) { dst.list28 = src.list28; src.list28 = 0; }
+		a_vector<uint16_t> guards = src.guards;
+		for (uint16_t ref : guards) {
+			unit_t* u = ai_region_unit(ref);
+			if (!u) { ai_region_guard_unlink(src, ref, nullptr); continue; }
+			if (!casters && ai_region_caster(u)) continue;
+			if (u_in_bunker(u) && bunker && !st.ai_players[u->owner].campaign) continue;
+			ai_region_guard_unlink(src, ref, u);
+			ai_region_assign(&dst, u, 1);
+		}
+		if (adopt) ai_region_adopt_pool(dst);
+	}
+
+	// 0x43B6D0/0x436E40/0x476930 as far as they decide whether a unit may be re-tasked.
+	// INFERENCE: 0x476930 is "has an enemy order target it can attack".
+	bool ai_region_unit_engaged(const unit_t* u) const {
+		const unit_t* t = u->order_target.unit;
+		if (!t) return false;
+		if (st.alliances[u->owner][ai_unit_owner(t)] != 0) return false;
+		if (u_hallucination(t) && visible_hp_plus_shields(t) != max_visible_hp_plus_shields(t)) return false;
+		return ai_region_can_attack(u, t);
+	}
+	bool ai_region_donor_ok(const unit_t* u, int type, bool bunker_arg) const {
+		if (!u->sprite || u->order_type->id == Orders::Die) return false;
+		if (ut_turret(u)) return false;
+		int t = (int)u->unit_type->id;
+		if (t != type && !(type == 5 && t == 0x1e)) return false;
+		if (!u_completed(u)) return false;
+		int o = (int)u->order_type->id;
+		if (o == 0x6a || o == 0x96) return false;
+		if (ai_region_unit_engaged(u)) return false;
+		if (bunker_arg && u_in_bunker(u)) return false;
+		if (t == 0) { if (o == 0x5c) return false; }
+		else if (!(t == 0x20 || t == 0x25 || t == 0x26 || t == 0x41 || t == 0x42)) {
+			if (visible_hp_plus_shields(u) < max_visible_hp_plus_shields(u) / 2) return false;
+		}
+		return true;
+	}
+
+	// 0x43BC40: the nearest guard of `type` from another region that can be spared; the donor
+	// region must keep its strength. 0x43BAC0 adds donors without that rule: other guards of
+	// a region with a lower +0x06, and (INFERENCE: pool units) idle units.
+	unit_t* ai_region_donor(state::ai_region_t& rec, int type, int x, int y, const state::ai_region_t& partner, int timer, bool relaxed) {
+		if (type == 5 && !relaxed) return nullptr;
+		a_vector<state::ai_region_t*> home(2048, nullptr); // by unit index (ref & 0x7ff)
+		for (auto& g : ai_regions_for(rec.player)) for (uint16_t ref : g.guards) home[ref & 0x7ff] = &g;
+		bool campaign = st.ai_players[rec.player].campaign;
+		unit_t* best = nullptr;
+		unsigned bestd = 0x98967f;
+		for (unit_t* u : ptr(st.player_units[rec.player])) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			if (relaxed) {
+				if (!ai_region_donor_ok(u, type, false)) continue;
+				unsigned d = (unsigned)xy_length(u->sprite->position - xy(x, y));
+				if (d >= bestd) continue;
+				state::ai_region_t* g = home[ai_region_ref(u) & 0x7ff];
+				if (!g) {
+					if (!ai_region_pool_unit(u, rec.player)) continue;
+					if (campaign) { if (rec.state == 7) continue; }
+					else if (!ai_region_attack_state(rec)) continue;
+				} else {
+					if (g->id == rec.id) continue;
+					if (g->state == 1 || g->state == 2) { if (!campaign) continue; }
+					if (u_in_bunker(u) && !campaign && !ai_region_attack_state(rec)) continue;
+					if ((rec.state == 7 || ai_region_attack_state(rec)) && g->id == partner.id) continue;
+					if ((int)g->timer06 >= timer) continue;
+				}
+				best = u; bestd = d;
+			} else {
+				if (ut_turret(u)) continue;
+				state::ai_region_t* g = home[ai_region_ref(u) & 0x7ff];
+				if (!g || (int)u->unit_type->id != type) continue;
+				if (!u_completed(u)) continue;
+				int o = (int)u->order_type->id;
+				if (o == 0x6a || o == 0x96 || ai_region_unit_engaged(u) || u_in_bunker(u)) continue;
+				int t = type;
+				if (t == 0) { if (o == 0x5c) continue; }
+				else if (!(t == 0x20 || t == 0x25 || t == 0x26 || t == 0x41 || t == 0x42)) {
+					if (visible_hp_plus_shields(u) < max_visible_hp_plus_shields(u) / 2) continue;
+				}
+				if (g->id == rec.id || g->state == 7 || g->state == 8 || g->state == 9) continue;
+				if ((rec.state == 7 || ai_region_attack_state(rec)) && g->id == partner.id) continue;
+				unsigned a = (unsigned)(uint16_t)u->air_strength, gr = (unsigned)(uint16_t)u->ground_strength;
+				if (a && (int)g->tot_b - (int)a < (int)g->def_air) continue;
+				if (gr && (int)g->tot_a - (int)gr <= (int)g->def_ground) continue;
+				unsigned d = (unsigned)xy_length(u->sprite->position - xy(x, y));
+				if (d < bestd) { best = u; bestd = d; }
+			}
+		}
+		return best;
+	}
+
+	// 0x43E2E0: pull one unit of `type` into `rec`.
+	bool ai_region_pull(state::ai_region_t& rec, int type, int timer) {
+		auto& recs = ai_regions_for(rec.player);
+		auto& partner = recs[rec.partner];
+		auto& c = game_st.regions.regions[rec.id].center;
+		int cx = (int)c.x.integer_part(), cy = (int)c.y.integer_part();
+		unit_t* u = ai_region_donor(rec, type, cx, cy, partner, timer, false);
+		if (!u) u = ai_region_donor(rec, type, cx, cy, partner, timer, true);
+		if (!u) return false;
+		state::ai_region_t* from = ai_region_guard_of(u);
+		if (from) ai_region_guard_unlink(*from, ai_region_ref(u), u);
+		ai_region_assign(&rec, u, 1);
+		int rid = ai_region_id_at(u->sprite->position);
+		if (from) ai_region_update_strength(*from);
+		else if (rid >= 0) ai_region_update_strength(recs[rid]);
+		return true;
+	}
+
+	// 0x447830: the define_max ceiling of the type is reached; 0 means no ceiling, 0xFF always reached.
+	bool ai_region_max_reached(int p, int type) const {
+		int m = ai_max_count(st.ai_players[p], type);
+		if (m <= 0) return false;
+		if (m == 0xff) return true;
+		int n = ai_owned_count(p, type, false);
+		if (type == 5) n += ai_owned_count(p, 0x1e, false);
+		return n >= m;
+	}
+
+	// 0x447980: max-heap on pri, 0x3f entries; a full heap replaces the last one. Kinds 1, 2, 4 and 8
+	// are refused at their define_max ceiling (jump table 0x447A50, bytes 0x447A58); 3, 5, 6, 7 are not.
+	void ai_region_request_push(int p, int unit, uint8_t pri, int region, int kind = 1) {
+		if ((kind == 1 || kind == 2 || kind == 4 || kind == 8) && ai_region_max_reached(p, unit)) return;
+		auto& h = st.ai_players[p].requests;
+		size_t i;
+		if (h.size() == 63) i = 62;
+		else { h.push_back({}); i = h.size() - 1; }
+		h[i] = {pri, (uint8_t)kind, (uint16_t)unit, (uint16_t)region};
+		while (i > 0) {
+			size_t par = (i - 1) / 2;
+			if (h[i].pri <= h[par].pri) break;
+			std::swap(h[i], h[par]);
+			i = par;
+		}
+	}
+
+	// 0x4476d0: the root is replaced by the last entry and sifted down (ties go right).
+	void ai_region_request_pop(int p) {
+		auto& h = st.ai_players[p].requests;
+		if (h.empty()) return;
+		size_t n = h.size() - 1;
+		if (n) h[0] = h[n];
+		h.pop_back();
+		size_t i = 0;
+		while (2 * i + 1 < n) {
+			size_t l = 2 * i + 1, r = l + 1;
+			size_t c = (r >= n || h[l].pri > h[r].pri) ? l : r;
+			if (h[i].pri >= h[c].pri) break;
+			std::swap(h[i], h[c]);
+			i = c;
+		}
+	}
+
+	// 0x4484A0: a morph or merge request also asks for its ingredients one priority lower (Guardian / Devourer a
+	// Mutalisk, Archon two High Templar, Dark Archon two Dark Templar, Lurker a Hydralisk); 0x435F10 merges them.
+	void ai_region_request_ingredients(int p, int type, uint8_t pri, int region) {
+		int ing = -1, n = 1;
+		if (type == 0x2c || type == 0x3e) ing = 0x2b;
+		else if (type == 0x44) { ing = 0x43; n = 2; }
+		else if (type == 0x3f) { ing = 0x3d; n = 2; }
+		else if (type == 0x67) ing = 0x26;
+		if (ing < 0) return;
+		for (int k = 0; k != n; ++k) ai_region_request_push(p, ing, (uint8_t)(pri - 1), region, 1);
+	}
+
+	// 0x43F100: raise the strength assigned to `rec` by `amount`. Stage 1 pulls existing units
+	// (0x43E760: one pull per type of the use list); stage 2 requests the defensebuild types
+	// (0x43F270-0x43F2F9). 0x3E7 ends the caller's loop. `d` is the region whose defence value
+	// is being met, `target` what is still missing (only a campaign AI stops at it).
+	unsigned ai_region_topup(state::ai_region_t& rec, const state::ai_region_t& d, bool air, unsigned target) {
+		auto& ai = st.ai_players[rec.player];
+		unsigned sum = 0;
+		if (rec.state == 4) {
+			if (game_st.regions.regions[d.id].tile_count < 0x10) return 0x3e7;
+		} else {
+			for (int type : ai.defense_units) {
+				if (type < 0 || type > 0xe3) continue;
+				if (ai_region_pull(rec, type, rec.timer06)) sum += (unsigned)(air ? game_st.unit_air_strength[(UnitTypes)type] : game_st.unit_ground_strength[(UnitTypes)type]);
+			}
+			if (sum) return sum;
+		}
+		if (ai.defense_build.empty()) return 0x3e7;
+		uint8_t pri = (uint8_t)(rec.timer06 + ai.region_counter);
+		for (int type : ai.defense_build) {
+			if (type < 0 || type > 0xe3) continue;
+			ai.region_busy = true;
+			ai_region_request_push(rec.player, type, pri, rec.id);
+			ai_region_request_ingredients(rec.player, type, pri, rec.id); // 0x43F2B9
+			sum += (unsigned)(air ? game_st.unit_air_strength[(UnitTypes)type] : game_st.unit_ground_strength[(UnitTypes)type]);
+			if (ai.campaign && sum >= target) break;
+		}
+		return sum ? sum : 0x3e7;
+	}
+
+	// --- P4a: unit creation routing and region requests -----------------------------------
+	state::ai_slot_tag* ai_region_tag_find(const unit_t* creator, unsigned slot) {
+		uint16_t ref = ai_region_ref(creator);
+		for (auto& t : st.ai_slots) if (t.unit == ref && t.slot == slot) return &t;
+		return nullptr;
+	}
+	void ai_region_tag_set(const unit_t* trainer, unsigned slot, int region, int type) {
+		if (auto* t = ai_region_tag_find(trainer, slot)) { t->state = 1; t->region = (uint16_t)region; t->type = (uint16_t)type; return; }
+		st.ai_slots.push_back({ai_region_ref(trainer), (uint8_t)slot, 1, (uint16_t)region, (uint16_t)type});
+	}
+	void ai_region_tag_erase(const state::ai_slot_tag* t) {
+		st.ai_slots.erase(st.ai_slots.begin() + (t - st.ai_slots.data()));
+	}
+
+
+	// 0x4A2830 -> 0x435DB0 / 0x43E280: `nu` appeared from `creator` (training completion, egg
+	// hatch, spawned broodling or hallucination). Workers and overlords register with a town
+	// instead (0x435700, 0x435770). The creator's slot block state 1 (a region request) makes
+	// the unit a guard of that region; state 2 (a pre-made town unit node) is the pool unit
+	// stand-in (ai_region_pool_unit), so no tag is written for it.
+	void ai_region_unit_created(unit_t* nu, const unit_t* creator) {
+		if (!nu || !creator || !nu->sprite || !nu->unit_type) return;
+		int co = creator->owner;
+		if (!ai_region_computer(co)) return;
+		int id = (int)nu->unit_type->id;
+		if (ut_worker(nu) || id == 0x2a) return;
+		if (id == 0x28) {
+			int rid = ai_region_id_at(nu->sprite->position);
+			if (rid < 0) return;
+			auto& rec = ai_regions_for(co)[rid];
+			if (rec.state == 0) ai_region_set_state(rec, 1);
+			ai_region_assign(&rec, nu, 1);
+			return;
+		}
+		if (id == 0x2c || id == 0x3e) return;
+		if (u_hallucination(nu)) {
+			int no = nu->owner;
+			int rid = ai_region_id_at(nu->sprite->position);
+			if (no < 0 || no >= 8 || rid < 0) return;
+			ai_region_assign(&ai_regions_for(no)[rid], nu, 1);
+			return;
+		}
+		if (id == 0x44 || id == 0x3f || id == 0x67 || id == 0xe || id == 0x54) return;
+		unsigned slot = (creator == nu || creator->unit_type == nu->unit_type) ? 0 : (unsigned)creator->build_queue_slot % 5;
+		auto* tag = ai_region_tag_find(creator, slot);
+		if (!tag) return; // no slot claims it: the type 1 pool (0x462960)
+		int region = tag->region;
+		bool match = tag->state == 1 && tag->type == (uint16_t)id;
+		ai_region_tag_erase(tag);
+		if (!match) return;
+		auto& recs = ai_regions_for(co);
+		if ((size_t)region >= recs.size()) return;
+		ai_region_assign(&recs[region], nu, 0);
+	}
+
+	// Minerals and gas of buildings whose worker is still on its way: 0x448890 / 0x434480 take them out of
+	// the budget a request is checked against (0x4487B0) until the building is placed.
+	void ai_committed(int owner, int& minerals, int& gas) {
+		minerals = gas = 0;
+		for (unit_t* u : ptr(st.player_units[owner])) {
+			if (!ut_worker(u) || u->build_queue.empty() || !ut_building(u->build_queue.front())) continue;
+			auto oid = u->order_type->id;
+			if (oid != Orders::PlaceBuilding && oid != Orders::PlaceProtossBuilding && oid != Orders::DroneStartBuild) continue;
+			minerals += u->build_queue.front()->mineral_cost;
+			gas += u->build_queue.front()->gas_cost;
+		}
+	}
+
+	// 0x4487B0: the player can pay right now (0x42CF70 for supply) and the budget of the turn (0x448890,
+	// lowered by 0x447D00 as requests are served) still covers it.
+	bool ai_can_afford(int owner, const unit_type_t* ut) {
+		auto& ai = st.ai_players[owner];
+		if (st.current_minerals[owner] < ut->mineral_cost || st.current_gas[owner] < ut->gas_cost) return false;
+		int sup = 0;
+		if (!ut_building(ut)) {
+			if (!has_available_supply_for(owner, ut, false)) return false;
+			sup = (int)ut->supply_required.raw_value * (ut_two_units_in_one_egg(ut) ? 2 : 1);
+		}
+		return ai.budget_min >= ut->mineral_cost && ai.budget_gas >= ut->gas_cost && ai.budget_sup >= sup;
+	}
+
+	// 0x447D00 with its flag set: a served request leaves the budget of the turn.
+	void ai_budget_spend(int owner, const unit_type_t* ut) {
+		auto& ai = st.ai_players[owner];
+		ai.budget_min -= ut->mineral_cost;
+		ai.budget_gas -= ut->gas_cost;
+		if (!ut_building(ut)) ai.budget_sup -= (int)ut->supply_required.raw_value * (ut_two_units_in_one_egg(ut) ? 2 : 1);
+	}
+
+	// 0x448890: the budget a turn starts from, current resources less what builders on their way will cost.
+	void ai_budget_refill(int p) {
+		auto& ai = st.ai_players[p];
+		int cm, cg;
+		ai_committed(p, cm, cg);
+		ai.budget_min = st.current_minerals[p] - cm;
+		ai.budget_gas = st.current_gas[p] - cg;
+		race_t r = st.players[p].race;
+		ai.budget_sup = std::min((int)st.supply_available[p][(size_t)r].raw_value, 400) - (int)st.supply_used[p][(size_t)r].raw_value;
+	}
+
+	// The units the 1.16.1 town AI keeps a type 3 control block for (0x433DD0): buildings (not geysers) and larvae.
+	bool ai_town_unit(const unit_t* u) const {
+		if (!u_completed(u) || unit_dying(u)) return false;
+		if (unit_is(u, UnitTypes::Resource_Vespene_Geyser)) return false;
+		return u_grounded_building(u) || unit_is(u, UnitTypes::Zerg_Larva);
+	}
+
+	bool ai_melee_computer(int p) const {
+		if (p < 0 || p >= 8) return false;
+		auto& ai = st.ai_players[p];
+		return ai.active && !ai.campaign && ai.main_ran && ai_region_computer(p);
+	}
+
+	// 0x4A28B0 for a type 3 unit: the control block ticks while the unit idles in order 0x9C. The timer
+	// is the unit's main order timer (+0x54): 15 on entry, then 3 frames after a failure and 45 after
+	// 0x4361A0 returned 1 (0x4A2956).
+	void ai_unit_tick(unit_t* u) {
+		int p = u->owner;
+		if (!ai_melee_computer(p)) return;
+		auto oid = u->order_type->id;
+		if (oid != Orders::ComputerAI && oid != Orders::Nothing && oid != Orders::Guard && oid != Orders::PlayerGuard && oid != Orders::Larva) return;
+		if (u->main_order_timer) return;
+		u->main_order_timer = 15;
+		u->main_order_timer = ai_town_serve(u) ? 45 : 3;
+	}
+
+	// 0x4361A0 for the top of the heap, kind from byte 0x19: 1 / 2 train (0x435F10), 3 an overlord or a
+	// morph (0x434FF0; other buildings wait for a worker, 0x4348C0), 4 a worker (0x434720), 5 / 6 an
+	// upgrade / research (0x434670 / 0x4345C0), 7 an addon (0x434E70). Only the top is looked at: a
+	// request nobody can serve right now holds back the ones below it until the heap is rebuilt
+	// (0x448890, once per turn). Kinds 4 to 7 return 1 whether they did anything or not, so the unit
+	// rests 45 frames. Before the kind is read a unit of a player with more than 1500 minerals and gas
+	// and nothing queued may post a unit (0x4361FD, priority 0xA0); an empty heap (kind 0, 0x4362D0)
+	// asks 0x433890 for one (priority 0x32) and serves it at once.
+	bool ai_town_serve(unit_t* u) {
+		int p = u->owner;
+		auto& ai = st.ai_players[p];
+		if (st.current_minerals[p] > 1500 && st.current_gas[p] > 1500 && u->build_queue.empty()) ai_auto_train(u, 0xa0);
+		if (ai.requests.empty()) {
+			if (!ai_auto_train(u, 0x32)) return true;
+			const state::ai_request top = ai.requests[0];
+			return ai_serve_train(u, top, get_unit_type((UnitTypes)top.unit));
+		}
+		const state::ai_request rq = ai.requests[0];
+		switch (rq.kind) {
+		case 5: ai_serve_upgrade(u, rq); return true;
+		case 6: ai_serve_research(u, rq); return true;
+		default: break;
+		}
+		const unit_type_t* ut = get_unit_type((UnitTypes)rq.unit);
+		switch (rq.kind) {
+		case 1: case 2: return ai_serve_train(u, rq, ut);
+		case 3: return ai_serve_morph(u, rq, ut);
+		case 4: ai_serve_worker(u, ut); return true;
+		case 8: return ai_serve_observer(u, rq, ut);
+		case 7: ai_serve_addon(u, rq, ut); return true;
+		default: return true;
+		}
+	}
+
+	// 0x433890: an idle completed production building (secondary order Nothing) posts a train request.
+	// A posted hint (0x690108, taken here) names the unit; INFERENCE: the type 1 node search of
+	// 0x462880 behind it finds nothing. Without a hint the player must hold 600 minerals and 300 gas
+	// with default build on (0x690100 bit 4 clear), and the building picks by type: Larva Hydralisk
+	// else Mutalisk, Barracks Marine unless capped else Ghost, Factory Goliath else Siege Tank, Starport
+	// Wraith unless capped else Battlecruiser, Robotics Facility Reaver, Gateway Dragoon else Zealot,
+	// Stargate Scout unless capped else Carrier (0x432B60: can build and not at its define_max).
+	// Returns whether the heap top is a request afterwards (0x447590).
+	bool ai_auto_train(unit_t* u, int pri) {
+		int p = u->owner;
+		auto& ai = st.ai_players[p];
+		if (!u_completed(u) || u->order_type->id == Orders::CompletingArchonSummon || u->order_type->id == Orders::ResetCollision) return false;
+		if (u->secondary_order_type->id != Orders::Nothing) return false;
+		int pick = -1;
+		if (ai.train_hint) {
+			int want = (int)ai.train_hint - 1;
+			ai.train_hint = 0;
+			if (want == 0xe4) return false;
+			pick = want;
+		} else {
+			if (st.current_minerals[p] < 600 || st.current_gas[p] < 300 || ai.default_build_off) return false;
+			auto skip = [&](int id) { return !unit_can_build(u, get_unit_type((UnitTypes)id)) || ai_region_max_reached(p, id); };
+			auto capped = [&](int id) { return ai_region_max_reached(p, id); };
+			switch (u->unit_type->id) {
+			case UnitTypes::Zerg_Larva: pick = !skip(0x26) ? 0x26 : !skip(0x2b) ? 0x2b : -1; break;
+			case UnitTypes::Terran_Barracks: pick = !capped(0) ? 0 : !skip(1) ? 1 : -1; break;
+			case UnitTypes::Terran_Factory: pick = !skip(3) ? 3 : !skip(5) ? 5 : -1; break;
+			case UnitTypes::Terran_Starport: pick = !capped(8) ? 8 : !skip(12) ? 12 : -1; break;
+			case UnitTypes::Protoss_Robotics_Facility: pick = !skip(0x53) ? 0x53 : -1; break;
+			case UnitTypes::Protoss_Gateway: pick = !skip(0x42) ? 0x42 : !capped(0x41) ? 0x41 : -1; break;
+			case UnitTypes::Protoss_Stargate: pick = !capped(0x46) ? 0x46 : !skip(0x48) ? 0x48 : -1; break;
+			default: break;
+			}
+		}
+		if (pick < 0 || pick >= 228) return false;
+		int rid = ai_region_id_at(u->sprite->position);
+		ai.region_busy = true; // 0x4485B0
+		ai_region_request_push(p, pick, (uint8_t)pri, rid < 0 ? 0 : rid, 1);
+		ai_region_request_ingredients(p, pick, (uint8_t)pri, rid < 0 ? 0 : rid);
+		return !ai.requests.empty() && ai.requests[0].kind != 0;
+	}
+
+	// A request nobody can serve (0x46DFC0 / 0x46DE90 refuse with a requirement code): it is dropped and
+	// the unit looks at the next one (0x434670 / 0x4345C0 end in 0x4361A0). A refusal that only concerns
+	// this unit leaves it for another.
+	void ai_serve_upgrade(unit_t* u, const state::ai_request& rq) {
+		int p = u->owner;
+		if (rq.unit >= 61) return;
+		const upgrade_type_t* up = get_upgrade_type((UpgradeTypes)rq.unit);
+		if (!unit_can_upgrade(u, up, p)) {
+			bool possible = false;
+			for (unit_t* o : ptr(st.player_units[p])) {
+				if (!unit_dying(o) && unit_can_upgrade(o, up, p)) { possible = true; break; }
+			}
+			if (!possible) { ai_region_request_pop(p); ai_town_serve(u); }
+			return;
+		}
+		auto& ai = st.ai_players[p];
+		int m = upgrade_mineral_cost(p, up), g = upgrade_gas_cost(p, up);
+		if (!has_available_resources_for(p, up, false) || ai.budget_min < m || ai.budget_gas < g) return;
+		ai_start_upgrade(u, up);
+		ai.budget_min -= m;
+		ai.budget_gas -= g;
+		ai_region_request_pop(p);
+	}
+
+	void ai_serve_research(unit_t* u, const state::ai_request& rq) {
+		int p = u->owner;
+		if (rq.unit >= 44) return;
+		const tech_type_t* tech = get_tech_type((TechTypes)rq.unit);
+		if (!unit_can_research(u, tech, p)) {
+			bool possible = false;
+			for (unit_t* o : ptr(st.player_units[p])) {
+				if (!unit_dying(o) && unit_can_research(o, tech, p)) { possible = true; break; }
+			}
+			if (!possible) { ai_region_request_pop(p); ai_town_serve(u); }
+			return;
+		}
+		auto& ai = st.ai_players[p];
+		if (!has_available_resources_for(p, tech, false) || ai.budget_min < tech->mineral_cost || ai.budget_gas < tech->gas_cost) return;
+		ai_start_research(u, tech);
+		ai.budget_min -= tech->mineral_cost;
+		ai.budget_gas -= tech->gas_cost;
+		ai_region_request_pop(p);
+	}
+
+	// 0x437570 / 0x4375F0: a Hydralisk / Mutalisk with no queued order and no order target, of the pool (taken at once)
+	// or the last guard of a region in state 0 / 4 / 5.
+	unit_t* ai_morph_source(int p, int type) {
+		unit_t* r = nullptr;
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die || (int)u->unit_type->id != type) continue;
+			if (!u->order_queue.empty() || u->order_target.unit) continue;
+			auto* g = ai_region_guard_of(u);
+			if (!g) return u;
+			if (g->state == 0 || g->state == 5 || g->state == 4) r = u;
+		}
+		return r;
+	}
+
+	// 0x437410 (High Templar) / 0x437320 (Dark Templar): completed, not loaded, not already merging; the first two of the
+	// pool or of guards of a region in state 0 / 4 / 5 / 8 / 9 (High Templar guards only with 75 energy), else the two
+	// lowest-energy guards (Dark Templar: the first and last guard seen).
+	bool ai_merge_pair(int p, int type, unit_t*& a, unit_t*& b) {
+		bool ht = type == 0x43;
+		auto merging = get_order_type(ht ? Orders::ArchonWarp : Orders::DarkArchonMeld);
+		int n = 0;
+		unit_t* pair[2] = {};
+		unit_t* lo1 = nullptr; unit_t* lo2 = nullptr;
+		int e1 = 9999, e2 = 9999;
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die || (int)u->unit_type->id != type) continue;
+			if (!u_completed(u) || u_loaded(u) || u->order_type == merging) continue;
+			auto* g = ai_region_guard_of(u);
+			if (!g) {
+				pair[n++] = u;
+				if (n == 2) { a = pair[0]; b = pair[1]; return true; }
+				continue;
+			}
+			int e = u->energy.integer_part();
+			if (ht) {
+				if (!lo1 || e < e1) { lo1 = u; e1 = e; }
+				else if (!lo2 || e < e2) { lo2 = u; e2 = e; }
+				if (e < 75) continue;
+			} else {
+				if (!lo1) lo1 = u; else lo2 = u;
+			}
+			int s = g->state;
+			if (s == 0 || s == 5 || s == 4 || s == 8 || s == 9) {
+				pair[n++] = u;
+				if (n == 2) { a = pair[0]; b = pair[1]; return true; }
+			}
+		}
+		if (lo1 && lo2) { a = lo1; b = lo2; return true; }
+		return false;
+	}
+
+	bool ai_serve_train(unit_t* u, const state::ai_request& rq, const unit_type_t* ut) {
+		int p = u->owner;
+		int t = rq.unit;
+		if (t == 0x44 || t == 0x3f) {
+			unit_t* a = nullptr; unit_t* b = nullptr;
+			if (ai_merge_pair(p, t == 0x44 ? 0x43 : 0x3d, a, b)) {
+				auto ord = get_order_type(t == 0x44 ? Orders::ArchonWarp : Orders::DarkArchonMeld);
+				set_unit_order(a, ord, b);
+				set_unit_order(b, ord, a);
+				ai_budget_spend(p, ut);
+			}
+			ai_region_request_pop(p);
+			return false;
+		}
+		if (t == 0x67 || t == 0x2c || t == 0x3e) {
+			unit_t* m = ai_morph_source(p, t == 0x67 ? 0x26 : 0x2b);
+			bool can = m && (t == 0x67 ? unit_can_use_tech(m, get_tech_type(TechTypes::Lurker_Aspect)) : unit_can_build(m, ut));
+			if (!can) { ai_region_request_pop(p); return false; }
+			if (!ai_can_afford(p, ut)) return false;
+			if (ai_region_max_reached(p, t)) { ai_region_request_pop(p); return false; }
+			if (!build_queue_push(m, ut)) return false;
+			ai_region_release(m, false); // 0x4A1E50
+			auto& recs = ai_regions_for(p);
+			if (rq.region < recs.size()) ai_region_assign(&recs[rq.region], m, 1); // 0x43DA20
+			ai_budget_spend(p, ut);
+			ai_region_request_pop(p);
+			set_unit_order(m, get_order_type(Orders::ZergUnitMorph));
+			return true;
+		}
+		// 0x435F10: the unit may already be training (0x4672F0 queues up to five); the wrong building (0x46E1C0
+		// code 0x19) leaves the request for another one, a requirement nobody meets drops it.
+		if (!unit_can_build(u, ut)) {
+			bool possible = false;
+			for (unit_t* o : ptr(st.player_units[p])) {
+				if (u_completed(o) && !unit_dying(o) && unit_can_build(o, ut)) { possible = true; break; }
+			}
+			if (!possible) ai_region_request_pop(p);
+			return false;
+		}
+		if (!ai_can_afford(p, ut)) return false; // 0x4487B0
+		if (ai_region_max_reached(p, t)) { ai_region_request_pop(p); return false; } // 0x447830
+		if (!build_queue_push(u, ut)) return false;
+		if (unit_race(ut) == race_t::zerg && unit_is(u, UnitTypes::Zerg_Larva)) set_unit_order(u, get_order_type(Orders::ZergUnitMorph));
+		else set_secondary_order(u, get_order_type(Orders::Train));
+		ai_region_tag_set(u, ((unsigned)u->build_queue_slot + (unsigned)u->build_queue.size() - 1) % 5, rq.region, rq.unit);
+		ai_budget_spend(p, ut); // 0x447D00
+		ai_region_request_pop(p);
+		return true;
+	}
+
+	// 0x435130: kind 8 is an Observer only (true when trained); past the define_max ceiling the request is
+	// dropped, a request nobody can serve is dropped and the next one served.
+	bool ai_serve_observer(unit_t* u, const state::ai_request& rq, const unit_type_t* ut) {
+		int p = u->owner;
+		if (rq.unit != (int)UnitTypes::Protoss_Observer) return false;
+		if (!unit_can_build(u, ut)) {
+			bool possible = false;
+			for (unit_t* o : ptr(st.player_units[p])) {
+				if (u_completed(o) && !unit_dying(o) && unit_can_build(o, ut)) { possible = true; break; }
+			}
+			if (!possible) { ai_region_request_pop(p); ai_town_serve(u); }
+			return false;
+		}
+		if (!ai_can_afford(p, ut)) return false;
+		if (ai_region_max_reached(p, rq.unit)) { ai_region_request_pop(p); return false; }
+		if (!build_queue_push(u, ut)) return false;
+		set_secondary_order(u, get_order_type(Orders::Train));
+		ai_budget_spend(p, ut);
+		ai_region_request_pop(p);
+		return true;
+	}
+
+	// 0x434720: the unit trains the worker when it can, the request is paid and the budget covers it.
+	void ai_serve_worker(unit_t* u, const unit_type_t* ut) {
+		int p = u->owner;
+		if (!unit_can_build(u, ut) || !ai_can_afford(p, ut)) return;
+		if (!build_queue_push(u, ut)) return;
+		if (unit_race(ut) == race_t::zerg && unit_is(u, UnitTypes::Zerg_Larva)) set_unit_order(u, get_order_type(Orders::ZergUnitMorph));
+		else set_secondary_order(u, get_order_type(Orders::Train));
+		ai_budget_spend(p, ut);
+		ai_region_request_pop(p);
+	}
+
+	// 0x434FF0: an overlord morphs from a larva; a Lair, Hive, Greater Spire or colony morph starts on the
+	// building that can do it.
+	bool ai_serve_morph(unit_t* u, const state::ai_request& rq, const unit_type_t* ut) {
+		int p = u->owner;
+		if (!ai_can_afford(p, ut)) return false;
+		if (rq.unit == (int)UnitTypes::Zerg_Overlord) {
+			if (!unit_is(u, UnitTypes::Zerg_Larva) || !unit_can_build(u, ut) || !build_queue_push(u, ut)) return false;
+			set_unit_order(u, get_order_type(Orders::ZergUnitMorph));
+			ai_budget_spend(p, ut);
+			ai_region_request_pop(p);
+			return false;
+		}
+		if (!ai_morph_type(rq.unit) || !unit_can_build(u, ut)) return false;
+		if (!build_queue_push(u, ut)) return false;
+		set_unit_order(u, get_order_type(Orders::ZergBuildingMorph));
+		ai_budget_spend(p, ut);
+		ai_region_request_pop(p);
+		return true;
+	}
+
+	static bool ai_morph_type(int t) {
+		return t == (int)UnitTypes::Zerg_Lair || t == (int)UnitTypes::Zerg_Hive || t == (int)UnitTypes::Zerg_Sunken_Colony
+			|| t == (int)UnitTypes::Zerg_Spore_Colony || t == (int)UnitTypes::Zerg_Greater_Spire;
+	}
+
+	// 0x434E70: the addon goes on the parent that ticks, or the parent lands where it fits.
+	void ai_serve_addon(unit_t* u, const state::ai_request& rq, const unit_type_t* ut) {
+		int p = u->owner;
+		auto& ai = st.ai_players[p];
+		xy town = rq.region < ai.town_goals.size() ? ai.town_goals[rq.region].town : xy();
+		if (!unit_can_build(u, ut) || !ai_can_afford(p, ut)) return;
+		if (!ai_place_addon(u, ut, town)) return;
+		ai_budget_spend(p, ut);
+		ai_region_request_pop(p);
+	}
+
+	typedef std::array<uint8_t, 4096> ai_site_buf;
+
+	static bool ai_site_empty(const ai_site_buf& b) {
+		for (uint8_t c : b) if (c) return false;
+		return true;
+	}
+
+	// 0x443790: clears the window cells a `sx` x `sy` tile building cannot start on when its footprint
+	// plus `margin` tiles would touch the `bw` x `bh` tile object whose centre tile is (tx, ty).
+	static void ai_site_block(ai_site_buf& b, int tx, int ty, int bw, int bh, int margin, int sx, int sy, xy center) {
+		int w = sx + 2 * margin + bw - 1, h = sy + 2 * margin + bh - 1;
+		int col0 = tx - bw / 2 - sx - margin + 1 - center.x / 32 + 32;
+		int row0 = ty - bh / 2 - sy - margin + 1 - center.y / 32 + 32;
+		for (int r = 0; r != h; ++r) {
+			if (row0 + r < 0 || row0 + r >= 64) continue;
+			for (int c = 0; c != w; ++c) if (col0 + c >= 0 && col0 + c < 64) b[(row0 + r) * 64 + col0 + c] = 0;
+		}
+	}
+
+	// 0x443F40: the same around a unit, sized by its type's placement box.
+	void ai_site_block_unit(ai_site_buf& b, const unit_t* u, int margin, const unit_type_t* ut, xy center) const {
+		ai_site_block(b, u->sprite->position.x / 32, u->sprite->position.y / 32, u->unit_type->placement_size.x / 32, u->unit_type->placement_size.y / 32,
+			margin, ut->placement_size.x / 32, ut->placement_size.y / 32, center);
+	}
+
+	// 0x436C10: no neighbour of the region is in state 3, holds a visible enemy or was recently attacked.
+	bool ai_site_region_calm(int p, int region) const {
+		auto& recs = st.ai_regions[p];
+		for (auto* nr : game_st.regions.regions[region].walkable_neighbors) {
+			if (nr->index >= recs.size()) continue;
+			auto& r = recs[nr->index];
+			if (r.state == 3 || r.enemy_ground || r.enemy_air || (r.flags & 0x20)) return false;
+		}
+		return true;
+	}
+
+	// 0x45CD00: a hatchery not yet complete that is morphing into a Lair, Hive, Greater Spire or colony.
+	bool ai_hatchery_morphing(const unit_t* u) const {
+		if (u_completed(u) || !unit_is(u, UnitTypes::Zerg_Hatchery) || u->build_queue.empty()) return false;
+		return ai_morph_type((int)u->build_queue.front()->id);
+	}
+
+	// 0x443AC0: defence structures of one type (colonies: any colony) keep off a disc round the ones
+	// standing; radius 17, 13, 9 and 5 tiles in turn when a disc would leave nothing.
+	void ai_site_defence_spread(ai_site_buf& b, int p, const unit_type_t* ut, xy center) const {
+		static const char* const pat[4] = {
+			"......xxxxx......" "....xxxxxxxxx...." "...xxxxxxxxxxx..." "..xxxxxxxxxxxxx.." ".xxxxxxxxxxxxxxx." ".xxxxxxxxxxxxxxx."
+			"xxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxx"
+			".xxxxxxxxxxxxxxx." ".xxxxxxxxxxxxxxx." "..xxxxxxxxxxxxx.." "...xxxxxxxxxxx..." "....xxxxxxxxx...." "......xxxxx......",
+			"....xxxxx...." "...xxxxxxx..." "..xxxxxxxxx.." ".xxxxxxxxxxx." "xxxxxxxxxxxxx" "xxxxxxxxxxxxx" "xxxxxxxxxxxxx" "xxxxxxxxxxxxx" "xxxxxxxxxxxxx"
+			".xxxxxxxxxxx." "..xxxxxxxxx.." "...xxxxxxx..." "....xxxxx....",
+			"...xxx..." ".xxxxxxx." ".xxxxxxx." "xxxxxxxxx" "xxxxxxxxx" "xxxxxxxxx" ".xxxxxxx." ".xxxxxxx." "...xxx...",
+			".xxx." "xxxxx" "xxxxx" "xxxxx" ".xxx."};
+		static const int dim[4] = {17, 13, 9, 5};
+		int tid = (int)ut->id;
+		bool colony = tid == (int)UnitTypes::Zerg_Creep_Colony;
+		for (int tries = 0; tries != 4; ++tries) {
+			ai_site_buf bak = b;
+			int n = dim[tries];
+			for (unit_t* u : ptr(st.player_units[p])) {
+				if (unit_dying(u)) continue;
+				int t = (int)u->unit_type->id;
+				bool same = colony ? (t == (int)UnitTypes::Zerg_Creep_Colony || t == (int)UnitTypes::Zerg_Spore_Colony || t == (int)UnitTypes::Zerg_Sunken_Colony) : t == tid;
+				if (!same) continue;
+				int row0 = (u->sprite->position.y - center.y) / 32 - n / 2 + 31;
+				int col0 = (u->sprite->position.x - center.x) / 32 - n / 2 + 31;
+				for (int k = 0; k != n; ++k) {
+					if (row0 + k >= 64) break;
+					if (row0 + k < 0) continue;
+					for (int m = 0; m != n; ++m) {
+						if (col0 + m >= 0 && col0 + m < 64 && pat[tries][k * n + m] == 'x') b[(row0 + k) * 64 + col0 + m] = 0;
+					}
+				}
+			}
+			if (!ai_site_empty(b)) return;
+			b = bak;
+		}
+	}
+
+	// 0x4449A0: spacing round the production, defence and colony buildings standing (1 or 2 tiles by
+	// type); Barracks, Factory, Robotics Facility and Gateway also keep to tiles whose eight neighbours
+	// were free. Nothing left restores the set from before.
+	void ai_site_spacing(ai_site_buf& b, int p, const unit_type_t* ut, xy center) const {
+		ai_site_buf bak = b;
+		auto margin = [](int t) {
+			switch (t) {
+			case (int)UnitTypes::Terran_Barracks: case (int)UnitTypes::Terran_Bunker: case (int)UnitTypes::Zerg_Creep_Colony: return 1;
+			case (int)UnitTypes::Terran_Factory: case (int)UnitTypes::Terran_Missile_Turret: case (int)UnitTypes::Protoss_Robotics_Facility:
+			case (int)UnitTypes::Protoss_Gateway: case (int)UnitTypes::Protoss_Photon_Cannon: return 2;
+			default: return 0;
+			}
+		};
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (unit_dying(u)) continue;
+			int m = margin((int)u->unit_type->id);
+			if (m) ai_site_block_unit(b, u, m, ut, center);
+		}
+		int tid = (int)ut->id;
+		if (tid == (int)UnitTypes::Terran_Barracks || tid == (int)UnitTypes::Terran_Factory || tid == (int)UnitTypes::Protoss_Robotics_Facility || tid == (int)UnitTypes::Protoss_Gateway) {
+			for (int i = 0; i != 64; ++i) {
+				for (int j = 0; j != 64; ++j) {
+					if (!b[i * 64 + j]) continue;
+					bool all = true;
+					for (int dy = -1; dy <= 1 && all; ++dy) {
+						for (int dx = -1; dx <= 1; ++dx) {
+							if (!dx && !dy) continue;
+							int r = i + dy, c = j + dx;
+							if (r < 0 || r >= 64 || c < 0 || c >= 64 || !bak[r * 64 + c]) { all = false; break; }
+						}
+					}
+					if (!all) b[i * 64 + j] = 0;
+				}
+			}
+		}
+		if (ai_site_empty(b)) b = bak;
+	}
+
+	// 0x483160 (region +0x20, set at map load): how many separate groups of unwalkable regions of 4+ tiles touch the
+	// region, at most 5; 0 below two. A region between two cliffs is a choke.
+	int ai_region_choke_value(const regions_t::region* r) const {
+		size_t seen[5];
+		int n = 0;
+		for (auto* q : r->non_walkable_neighbors) {
+			if (q->tile_count < 4) continue;
+			bool dup = false;
+			for (int k = 0; k != n; ++k) if ((uint16_t)seen[k] == (uint16_t)q->group_index) { dup = true; break; }
+			if (dup) continue;
+			if (n + 1 >= 5) return 5;
+			seen[n++] = q->group_index;
+		}
+		return n >= 2 ? n : 0;
+	}
+
+	xy ai_rc(const regions_t::region* r) const {
+		return xy((int)r->center.x.integer_part(), (int)r->center.y.integer_part());
+	}
+
+	// 0x4E1D90 between two regions: the engine's long path (pathfinder_find_long_path) with the regions of `cut` taken
+	// out of every neighbour list as 0x4E2820 does (each removal also lowers the walkable count, so a removed unwalkable
+	// neighbour drops the last walkable one). `exhausted`: the open list ran dry (path +0x1C).
+	bool ai_region_path(const regions_t::region* src, const regions_t::region* dst, xy ps, xy pd,
+		const a_vector<const regions_t::region*>& cut, a_vector<const regions_t::region*>& path, bool& exhausted) const {
+		path.clear();
+		exhausted = false;
+		if (src == dst) return false;
+		struct node_t {
+			node_t* prev = nullptr;
+			xy_fp8 pos;
+			const regions_t::region* region = nullptr;
+			fp8 total_cost{};
+			fp8 estimated_remaining_cost{};
+			fp8 estimated_final_cost{};
+			bool visited = false;
+		};
+		struct cmp_node {
+			bool operator()(const node_t* a, const node_t* b) const {
+				return a->estimated_final_cost < b->estimated_final_cost;
+			}
+		};
+		a_vector<node_t*> open;
+		a_list<node_t> all_nodes;
+		a_vector<node_t*> at(game_st.regions.regions.size(), nullptr);
+		auto region_pos = [&](const regions_t::region* r) {
+			if (r == src) return to_xy_fp8(ps);
+			if (r == dst) return to_xy_fp8(pd);
+			return r->center;
+		};
+		auto is_cut = [&](const regions_t::region* r) {
+			for (auto* c : cut) if (c == r) return true;
+			return false;
+		};
+		xy_fp8 to_pos = region_pos(dst);
+		all_nodes.emplace_back();
+		node_t* start_node = &all_nodes.back();
+		start_node->pos = region_pos(src);
+		start_node->region = src;
+		start_node->estimated_remaining_cost = fp8::integer(128 * 128);
+		start_node->estimated_final_cost = start_node->estimated_remaining_cost;
+		at[src->index] = start_node;
+		open.push_back(start_node);
+		binary_heap_up(std::prev(open.end()), open.begin(), open.end(), cmp_node());
+		node_t* goal_node = nullptr;
+		a_vector<const regions_t::region*> nb;
+		while (!open.empty()) {
+			node_t* cur = open.front();
+			std::swap(open.front(), open.back());
+			open.pop_back();
+			binary_heap_down(open.begin(), open.begin(), open.end(), cmp_node());
+			if (cur->region == dst) {
+				goal_node = cur;
+				break;
+			}
+			cur->visited = true;
+			auto add = [&](const regions_t::region* r) {
+				if (open.size() == 125) return;
+				if (all_nodes.size() == 350) return;
+				xy_fp8 pos = region_pos(r);
+				fp8 cost = xy_length(pos - cur->pos);
+				if (r->group_index != src->group_index) cost *= 2;
+				fp8 total_cost = cur->total_cost + cost;
+				node_t* n = at[r->index];
+				if (!n) {
+					all_nodes.emplace_back();
+					n = &all_nodes.back();
+					n->prev = cur;
+					n->pos = pos;
+					n->region = r;
+					n->total_cost = total_cost;
+					n->estimated_remaining_cost = xy_length(to_pos - pos);
+					n->estimated_final_cost = n->total_cost + n->estimated_remaining_cost;
+					n->visited = false;
+					at[r->index] = n;
+					open.push_back(n);
+					binary_heap_up(std::prev(open.end()), open.begin(), open.end(), cmp_node());
+				} else if (cur->prev != n) {
+					if (total_cost < n->total_cost) {
+						n->prev = cur;
+						n->total_cost = total_cost;
+						fp8 estimated_final_cost = n->total_cost + n->estimated_remaining_cost;
+						if (n->visited) {
+							n->estimated_final_cost = estimated_final_cost;
+							n->visited = false;
+							open.push_back(n);
+							binary_heap_up(std::prev(open.end()), open.begin(), open.end(), cmp_node());
+						} else {
+							n->estimated_final_cost = estimated_final_cost;
+							binary_heap_up(std::find(open.begin(), open.end(), n), open.begin(), open.end(), cmp_node());
+						}
+					}
+				}
+			};
+			size_t w = cur->region->walkable_neighbors.size();
+			nb.clear();
+			size_t removed = 0;
+			for (auto* q : cur->region->walkable_neighbors) {
+				if (!cut.empty() && is_cut(q)) ++removed;
+				else nb.push_back(q);
+			}
+			for (auto* q : cur->region->non_walkable_neighbors) {
+				if (!cut.empty() && is_cut(q)) ++removed;
+				else nb.push_back(q);
+			}
+			size_t wc = w > removed ? w - removed : 0;
+			for (size_t k = 0; k != wc; ++k) add(nb[k]);
+			if (cur->region->group_index != src->group_index) {
+				for (size_t k = wc; k < nb.size(); ++k) add(nb[k]);
+			}
+			if (open.size() == 125) break;
+			if (all_nodes.size() == 350) break;
+		}
+		if (!goal_node && !open.empty()) goal_node = open.front();
+		if (!goal_node) {
+			exhausted = true;
+			start_node->estimated_remaining_cost = xy_length(to_pos - start_node->region->center);
+			fp8 best_cost = start_node->estimated_remaining_cost;
+			node_t* best_node = start_node;
+			for (auto i = std::next(all_nodes.begin()); i != all_nodes.end(); ++i) {
+				if (i->estimated_remaining_cost < best_cost) {
+					best_cost = i->estimated_remaining_cost;
+					best_node = &*i;
+				}
+			}
+			goal_node = best_node;
+		}
+		size_t full = 0;
+		for (auto* n = goal_node; n; n = n->prev) ++full;
+		for (size_t i = full; i > 50; --i) goal_node = goal_node->prev;
+		for (auto* n = goal_node; n; n = n->prev) path.insert(path.begin(), n->region);
+		return !path.empty();
+	}
+
+	// 0x444100: the path distance in tiles between two points: straight within one region or when the region path
+	// has at most two regions, 9999 across region groups, else from the first point through the centres of the inner
+	// regions of the path to the second.
+	int ai_path_distance(xy a, xy b) const {
+		if (!is_in_map_bounds(a) || !is_in_map_bounds(b)) return 9999;
+		auto* ra = get_region_at(a);
+		auto* rb = get_region_at(b);
+		if (ra == rb) return xy_length(b - a) / 32;
+		if (ra->group_index != rb->group_index) return 9999;
+		static const a_vector<const regions_t::region*> none;
+		a_vector<const regions_t::region*> path;
+		bool ex;
+		if (!ai_region_path(ra, rb, a, b, none, path, ex)) return 9999;
+		size_t n = path.size();
+		if (n <= 2) return xy_length(b - a) / 32;
+		int d = xy_length(ai_rc(path[1]) - a);
+		for (size_t i = 2; i + 1 < n; ++i) d += xy_length(ai_rc(path[i]) - ai_rc(path[i - 1]));
+		d += xy_length(b - ai_rc(path[n - 2]));
+		return d / 32;
+	}
+
+	// 0x4E2700: the region path from a to b (between the region centres) and, among its regions lo .. min(L - 2, hi),
+	// the one with the highest choke value (ties: the later). 0 found, 2 no path, 3 no choke on it, 4 too short.
+	int ai_choke_pick(const regions_t::region* a, const regions_t::region* b, int lo, int hi,
+		const a_vector<const regions_t::region*>& cut, const regions_t::region*& out, size_t& len) const {
+		a_vector<const regions_t::region*> path;
+		bool ex;
+		if (!ai_region_path(a, b, ai_rc(a), ai_rc(b), cut, path, ex) || ex) return 2;
+		int n = (int)path.size();
+		len = path.size();
+		if (n < lo) return 4;
+		int top = n - 2;
+		if (top >= hi) top = hi;
+		if (top < lo) return 4;
+		int best = 0;
+		for (int i = lo; i <= top; ++i) {
+			int v = ai_region_choke_value(path[i]);
+			if (v && v >= best) { best = v; out = path[i]; }
+		}
+		return best ? 0 : 3;
+	}
+
+	// 0x4E29B0: up to three choke regions between a and b. Each found one is cut from the graph (0x4E2820) and the
+	// path searched again; when the path breaks, the regions cut so far close the way and their number is returned;
+	// after three cuts a path more than 10 regions longer than the first also gives 3.
+	int ai_chokes(const regions_t::region* a, const regions_t::region* b, int width, const regions_t::region* out[3]) const {
+		const int lo = 2;
+		if (a == b || width < lo) return 0;
+		if (a->group_index != b->group_index) return 0;
+		a_vector<const regions_t::region*> cut;
+		size_t len0 = 0, len = 0;
+		if (ai_choke_pick(a, b, lo, width, cut, out[0], len0) != 0) return 0;
+		const regions_t::region* spare = nullptr;
+		for (int k = 1; k <= 3; ++k) {
+			cut.push_back(out[k - 1]);
+			int st_ = ai_choke_pick(a, b, lo, width, cut, k < 3 ? out[k] : spare, len);
+			if (st_) return st_ == 3 ? 0 : k;
+		}
+		return (int)len0 + 10 < (int)len ? 3 : 0;
+	}
+
+	// 0x444EB0: the defence regions of a town region: for each enemy, its unit nearest the region centre (0x4A0EC0)
+	// and the choke regions on the way to it, widths 2 to 6, kept when there are at most `maxn`.
+	void ai_defence_regions(int p, int rid, int maxn, a_vector<uint16_t>& list) const {
+		list.clear();
+		auto& rgs = game_st.regions.regions;
+		if (rid < 0 || (size_t)rid >= rgs.size()) return;
+		const regions_t::region* r = &rgs[rid];
+		xy c = ai_rc(r);
+		for (int q = 0; q != 8; ++q) {
+			if (st.alliances[p][q]) continue;
+			const unit_t* e = nullptr;
+			int bd = 99999999;
+			for (const unit_t* u : ptr(st.player_units[q])) {
+				if (!u->sprite || u->order_type->id == Orders::Die) continue;
+				if (u->unit_type->flags & unit_type_t::flag_turret) continue;
+				int o = u->owner == 11 ? (int)u->sprite->owner : (int)u->owner;
+				if (o < 0 || o >= 12 || st.alliances[p][o]) continue;
+				if (!get_region_at(u->sprite->position)->walkable()) continue;
+				int d = xy_length(u->sprite->position - c);
+				if (d < bd) { bd = d; e = u; }
+			}
+			if (!e) continue;
+			const regions_t::region* er = get_region_at(e->sprite->position);
+			for (int w = 2; w <= 6; ++w) {
+				const regions_t::region* ch[3] = {};
+				int n = ai_chokes(r, er, w, ch);
+				if (!n || n > maxn) continue;
+				for (int k = 0; k != n; ++k) {
+					uint16_t id = (uint16_t)ch[k]->index;
+					if (std::find(list.begin(), list.end(), id) == list.end()) list.push_back(id);
+				}
+				break;
+			}
+		}
+	}
+
+	// 0x4442E0: of the defence regions, the one whose nearest own Bunker / Creep Colony / Sunken Colony (path distance)
+	// is farthest (ties: the first); -1 without defence regions.
+	int ai_defence_pick(int p, const a_vector<uint16_t>& list) const {
+		if (list.empty()) return -1;
+		if (list.size() == 1) return list[0];
+		a_vector<int> mins(list.size(), 99999999);
+		for (const unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			int t = (int)u->unit_type->id;
+			if (t != 0x7d && t != 0x8f && t != 0x92) continue;
+			for (size_t k = 0; k != list.size(); ++k) {
+				int d = ai_path_distance(u->sprite->position, ai_rc(&game_st.regions.regions[list[k]]));
+				if (d < mins[k]) mins[k] = d;
+			}
+		}
+		size_t bk = 0;
+		for (size_t k = 1; k != list.size(); ++k) if (mins[k] > mins[bk]) bk = k;
+		return list[bk];
+	}
+
+	// 0x4465C0 -> 0x4461B0: candidate tiles of a 64 x 64 window (the tile of `center` - 32 on each axis)
+	// are marked by 0x445D60 (the type fits there; an addon parent also needs the 2 x 2 spot at +4,+1)
+	// and thinned: hard by 0x443900 (region group of the town), 0x443870 (no unsafe neighbour region;
+	// not for a hall or pylon) and 0x444E20 (within `maxdist` tiles); then by filters that keep the
+	// previous set when they would empty it: 0x4436C0 (ground height of the town), 0x443E30 (a margin
+	// of 1 round unwalkable tiles), 0x444CE0 (2 round depots and resource fields), 0x443CC0 (addon spots
+	// of own parents), 0x4448D0 / 0x443AC0 / 0x4449A0 (pylon, defence structure, building spacing) and
+	// 0x443610 (the street lines through the town). The survivor nearest to the town wins within
+	// `maxdist` tiles, else the nearest beyond; ties keep the first. Distances are path distances (0x444100). A Bunker,
+	// and a Creep Colony without the creep bit, is measured from the defence region 0x4442E0 picks (then neither the
+	// defence disc nor the street lines apply; nothing found: a second pass from the centre). Not ported: the pylon
+	// centre 0x440420.
+	bool ai_site_search(const unit_t* worker, const unit_type_t* ut, xy center, int maxdist, xy& out, const a_vector<uint16_t>* defence = nullptr) const {
+		int p = worker->owner;
+		int tid = (int)ut->id;
+		int cxt = center.x / 32, cyt = center.y / 32;
+		ai_site_buf b;
+		b.fill(0);
+		auto px = [&](int j) { return center.x - 1024 + 32 * j; };
+		auto py = [&](int i) { return center.y - 1024 + 32 * i; };
+		bool parent = tid == (int)UnitTypes::Terran_Command_Center || tid == (int)UnitTypes::Terran_Factory
+			|| tid == (int)UnitTypes::Terran_Starport || tid == (int)UnitTypes::Terran_Science_Facility;
+		bool hall = tid == (int)UnitTypes::Terran_Command_Center || tid == (int)UnitTypes::Zerg_Hatchery || tid == (int)UnitTypes::Protoss_Nexus;
+		const unit_type_t* turret = get_unit_type(UnitTypes::Terran_Missile_Turret);
+		int lo = 32 - maxdist / 2, hi = lo + maxdist;
+		for (int i = lo; i < hi; ++i) {
+			for (int j = lo; j < hi; ++j) {
+				int tx = cxt - 32 + j, ty = cyt - 32 + i;
+				if (tx < 0 || ty < 0 || tx >= (int)game_st.map_tile_width || ty >= (int)game_st.map_tile_height) continue;
+				if (parent && !can_place_building(worker, p, turret, xy((tx + 4) * 32 + 32, (ty + 1) * 32 + 32), true, false, false)) continue;
+				xy pos(tx * 32 + ut->placement_size.x / 2, ty * 32 + ut->placement_size.y / 2);
+				if (!can_place_building(worker, p, ut, pos, true, false, false)) continue;
+				b[i * 64 + j] = 1;
+			}
+		}
+		auto* creg = get_region_at(center);
+		for (int i = 0; i != 64; ++i) {
+			for (int j = 0; j != 64; ++j) {
+				if (!b[i * 64 + j]) continue;
+				xy q(px(j), py(i));
+				if (!is_in_map_bounds(q) || get_region_at(q)->group_index != creg->group_index) { b[i * 64 + j] = 0; continue; }
+				if (tid != (int)UnitTypes::Protoss_Pylon && !hall && !ai_site_region_calm(p, (int)get_region_at(q)->index)) { b[i * 64 + j] = 0; continue; }
+				if (ai_path_distance(center, q) > maxdist) b[i * 64 + j] = 0; // 0x444E20
+			}
+		}
+		if (ai_site_empty(b)) return false;
+		auto soft = [&](auto&& f) {
+			ai_site_buf bak = b;
+			f();
+			if (ai_site_empty(b)) b = bak;
+		};
+		soft([&] {
+			int h0 = get_ground_height_at(center);
+			for (int i = 0; i != 64; ++i) for (int j = 0; j != 64; ++j) {
+				if (b[i * 64 + j] && get_ground_height_at(xy(px(j), py(i))) != h0) b[i * 64 + j] = 0;
+			}
+		});
+		soft([&] {
+			for (int i = 0; i != 64; ++i) {
+				int ty = cyt - 32 + i;
+				if (ty < 0 || ty >= (int)game_st.map_tile_height) continue;
+				for (int j = 0; j != 64; ++j) {
+					int tx = cxt - 32 + j;
+					if (tx < 0 || tx >= (int)game_st.map_tile_width) continue;
+					if (st.tiles[ty * game_st.map_tile_width + tx].flags & tile_t::flag_walkable) continue;
+					ai_site_block(b, tx, ty, 1, 1, 1, ut->placement_size.x / 32, ut->placement_size.y / 32, center);
+				}
+			}
+		});
+		if (!hall && !ut_addon(ut)) {
+			soft([&] {
+				for (unit_t* u : ptr(st.player_units[p])) {
+					if (unit_dying(u)) continue;
+					bool depot = (u_completed(u) || unit_is(u, UnitTypes::Zerg_Lair) || unit_is(u, UnitTypes::Zerg_Hive) || ai_hatchery_morphing(u))
+						&& u_grounded_building(u) && ut_resource_depot(u);
+					if (depot || ut_resource(u)) ai_site_block_unit(b, u, 2, ut, center);
+				}
+				for (unit_t* u : ptr(st.player_units[11])) {
+					if (!unit_dying(u) && ut_resource(u)) ai_site_block_unit(b, u, 2, ut, center);
+				}
+			});
+		}
+		soft([&] {
+			int sy = ut->placement_size.y / 32;
+			for (unit_t* u : ptr(st.player_units[p])) {
+				if (unit_dying(u)) continue;
+				int t = (int)u->unit_type->id;
+				if (t != (int)UnitTypes::Terran_Command_Center && t != (int)UnitTypes::Terran_Factory && t != (int)UnitTypes::Terran_Starport && t != (int)UnitTypes::Terran_Science_Facility) continue;
+				int row = u->sprite->position.y / 32 - cyt + 33, col = u->sprite->position.x / 32 - cxt + 34;
+				for (int k = 0; k != 2; ++k, ++col) {
+					if (col < 0 || col >= 64) continue;
+					for (int m = 0; m != sy + 1; ++m) if (row - m >= 0 && row - m < 64) b[(row - m) * 64 + col] = 0;
+				}
+			}
+		});
+		bool creep_bit = st.ai_players[p].creep_flag;
+		bool has_defence = defence && !defence->empty();
+		int target_region = -1;
+		if (tid == (int)UnitTypes::Terran_Bunker || (tid == (int)UnitTypes::Zerg_Creep_Colony && !creep_bit)) {
+			if (defence) target_region = ai_defence_pick(p, *defence);
+		}
+		if (!hall) {
+			if (tid == (int)UnitTypes::Terran_Missile_Turret || tid == (int)UnitTypes::Protoss_Photon_Cannon) {
+				ai_site_defence_spread(b, p, ut, center);
+			} else if (tid == (int)UnitTypes::Terran_Bunker || tid == (int)UnitTypes::Zerg_Creep_Colony) {
+				// 0x446293 / 0x4462B7: with defence regions (and, for a colony, without the creep bit) no disc.
+				if ((tid == (int)UnitTypes::Zerg_Creep_Colony && creep_bit) || !has_defence) ai_site_defence_spread(b, p, ut, center);
+			} else if (tid == (int)UnitTypes::Protoss_Pylon) {
+				soft([&] {
+					for (int i = 0; i != 64; ++i) for (int j = 0; j != 64; ++j) {
+						if (b[i * 64 + j] && is_in_psionic_matrix(p, xy(px(j), py(i)))) b[i * 64 + j] = 0;
+					}
+				});
+			} else {
+				ai_site_spacing(b, p, ut, center);
+			}
+		}
+		if (!hall && target_region < 0) { // 0x443610 only with the street-line flag of 0x4465C0
+			static const int lines[13][2] = {{32, 0}, {0, 32}, {31, 0}, {0, 31}, {33, 0}, {0, 33}, {30, 0}, {29, 0}, {0, 30}, {28, 0}, {0, 29}, {27, 0}, {0, 28}};
+			ai_site_buf bak = b;
+			for (auto& l : lines) {
+				for (int k = 0; k != 64; ++k) b[(l[1] ? l[1] : k) * 64 + (l[0] ? l[0] : k)] = 0;
+				if (ai_site_empty(b)) { b = bak; break; }
+			}
+		}
+		int ttx = cxt, tty = cyt;
+		if (target_region >= 0) {
+			xy rc = ai_rc(&game_st.regions.regions[target_region]);
+			ttx = rc.x / 32;
+			tty = rc.y / 32;
+		}
+		for (int pass = 0; pass != 2; ++pass) {
+			unsigned best_in = 99999999, best_out = 99999999;
+			xy pos_in, pos_out;
+			bool have_in = false, have_out = false;
+			for (int i = 0; i != 64; ++i) {
+				for (int j = 0; j != 64; ++j) {
+					if (!b[i * 64 + j]) continue;
+					int tx = cxt - 32 + j, ty = cyt - 32 + i;
+					unsigned d = (unsigned)ai_path_distance(xy(ttx * 32, tty * 32), xy(tx * 32, ty * 32));
+					if (d >= best_in) continue;
+					xy pos(tx * 32 + ut->placement_size.x / 2, ty * 32 + ut->placement_size.y / 2);
+					if (d > (unsigned)maxdist) {
+						if (d >= best_out) continue;
+						best_out = d; pos_out = pos; have_out = true;
+					} else {
+						best_in = d; pos_in = pos; have_in = true;
+					}
+				}
+			}
+			if (have_in) { out = pos_in; return true; }
+			if (have_out) { out = pos_out; return true; }
+			if (target_region < 0) break;
+			ttx = cxt; // 0x446968: a second pass from the centre
+			tty = cyt;
+		}
+		return false;
+	}
+
+	// 0x4A28B0 -> 0x435210 -> 0x4348C0 for a worker. INFERENCE for which worker and when: every worker is
+	// offered the request once per 12 of its 9 frame order cycles. The decoded rule (0x435BD0 -> 0x435900:
+	// a worker whose +0x0C stamp, in elapsed SECONDS, is 60 s old is forced into order 0x9C with +0x0B = 10
+	// and +0x0A + 1; 0x4A28B0 ticks it every 16 frames, 0x435210 calls 0x4348C0 at +0x0B == 0, which needs
+	// +0x0A < 3; a new worker ticks at once) measured worse and stalled Zerg.
+	void ai_worker_tick(unit_t* w) {
+		int p = w->owner;
+		if (!ai_melee_computer(p) || !ut_worker(w) || !u_completed(w) || unit_dying(w)) return;
+		if (((st.current_frame / 9) + (unsigned)w->index) % 12 != 0) return;
+		ai_worker_build(w);
+	}
+
+	// INFERENCE for the town test of 0x4348C0 (the worker's town must be the town of the request, any
+	// worker for a Supply Depot): the worker belongs to the town of its nearest completed depot.
+	bool ai_worker_town_ok(const unit_t* w, int type, xy town) const {
+		if (type == (int)UnitTypes::Terran_Supply_Depot) return true;
+		const unit_t* a = nullptr;
+		const unit_t* b = nullptr;
+		int da = 0x7fffffff, db = 0x7fffffff;
+		for (const unit_t* h : ptr(st.player_units[w->owner])) {
+			if (!ut_resource_depot(h) || !u_completed(h) || unit_dying(h)) continue;
+			int d1 = (int)xy_length(h->sprite->position - w->sprite->position);
+			int d2 = (int)xy_length(h->sprite->position - town);
+			if (d1 < da) { da = d1; a = h; }
+			if (d2 < db) { db = d2; b = h; }
+		}
+		return a == b;
+	}
+
+	// 0x4348C0 for a worker: the top request is a building, the worker belongs to the town, can build the
+	// type, the request is paid for, and a site exists. A failed search blocks building requests for the turn (0x6900F9) and drops the request
+	// (0x433640).
+	void ai_worker_build(unit_t* w) {
+		int p = w->owner;
+		auto& ai = st.ai_players[p];
+		if (ai.requests.empty() || ai.requests[0].kind != 3) return;
+		auto oid = w->order_type->id;
+		if (oid == Orders::ConstructingBuilding || oid == Orders::PlaceBuilding || oid == Orders::PlaceProtossBuilding
+			|| oid == Orders::DroneStartBuild || oid == Orders::DroneBuild || oid == Orders::DroneLand || oid == Orders::CreateProtossBuilding) return;
+		// A worker that already carries a building (still finishing its gather trip) is not offered another: in 1.16.1 only a
+		// worker idling in order 0x9C reaches 0x4348C0.
+		if (!w->build_queue.empty() && ut_building(w->build_queue.front())) return;
+		const state::ai_request rq = ai.requests[0];
+		const unit_type_t* ut = get_unit_type((UnitTypes)rq.unit);
+		if (!ut_building(ut) || ai_morph_type(rq.unit) || !ai_can_afford(p, ut)) return;
+		xy town = rq.region < ai.town_goals.size() ? ai.town_goals[rq.region].town : ai.town_pos;
+		if (town == xy()) town = w->sprite->position;
+		if (!ai_worker_town_ok(w, rq.unit, town)) return;
+		const order_type_t* build_order;
+		auto r = unit_race(w);
+		if (r == race_t::zerg) build_order = get_order_type(Orders::DroneStartBuild);
+		else if (r == race_t::protoss) build_order = get_order_type(Orders::PlaceProtossBuilding);
+		else build_order = get_order_type(Orders::PlaceBuilding);
+		if (!unit_build_order_valid(w, build_order, ut, p)) return;
+		if (ai.place_fail) { ai_region_request_pop(p); return; }
+		// 0x4348C0: a hall is placed like any building, round the request's town (0x444630 base location when the town has
+		// one, else the town centre; window 0x40); the town's tracked geyser (0x432B90 (1, 1)) is the refinery's site.
+		xy site;
+		bool found = false;
+		if (unit_is_refinery(ut)) {
+			for (unit_t* g : ptr(st.player_units[11])) {
+				if (!unit_is(g, UnitTypes::Resource_Vespene_Geyser) || xy_length(g->sprite->position - town) > 32 * 24) continue;
+				if (can_place_building(w, p, ut, g->sprite->position, false, false)) { site = g->sprite->position; found = true; break; }
+			}
+		} else {
+			// 0x434B95 / 0x4349F3: a Creep Colony or Photon Cannon takes the defence regions of the town (at most 4), a
+			// Bunker those of its centre (at most 1; the centre is the town: the region flag 0x02 of 0x4376F0 is set only
+			// by build_bunkers, which no script uses).
+			a_vector<uint16_t> defence;
+			int town_rid = is_in_map_bounds(town) ? (int)get_region_at(town)->index : -1;
+			if (ut->id == UnitTypes::Zerg_Creep_Colony || ut->id == UnitTypes::Protoss_Photon_Cannon) ai_defence_regions(p, town_rid, 4, defence);
+			else if (ut->id == UnitTypes::Terran_Bunker) ai_defence_regions(p, town_rid, 1, defence);
+			found = ai_site_search(w, ut, town, ut->id == UnitTypes::Terran_Missile_Turret ? 40 : 64, site, &defence);
+			if (found && ut->id == UnitTypes::Terran_Bunker) {
+				// 0x434A49: the bunker's region, when idle, becomes a guarded region (state 4, flags 0x41, ground value 1000).
+				int rid = (int)get_region_at(site)->index;
+				auto& rec = ai_regions_for(p)[rid];
+				if (rec.state == 0) {
+					ai_region_set_state(rec, 4);
+					rec.flags |= 0x41;
+					if (game_st.regions.regions[rid].walkable()) rec.def_ground = 1000;
+				}
+			}
+		}
+		if (!found) { ai.place_fail = 1; ai_region_request_pop(p); return; }
+		place_building(w, build_order, ut, site);
+		if (w->build_queue.empty() || w->build_queue.front() != ut) return;
+		ai_budget_spend(p, ut);
+		ai_region_request_pop(p);
+	}
+
+	// The addon goes on `parent` (idle, no addon yet) or the parent lands where both fit.
+	bool ai_place_addon(unit_t* parent, const unit_type_t* ut, xy town) {
+		int owner = parent->owner;
+		if (!ut_building(parent) || !u_completed(parent) || unit_dying(parent) || !u_grounded_building(parent) || unit_addon(parent)) return false;
+		if (parent->secondary_order_type->id == Orders::BuildAddon) return false;
+		auto addon_pos_for = [&](xy bpos) {
+			xy p = bpos - parent->unit_type->placement_size / 2;
+			p += ut->addon_position;
+			p += ut->placement_size / 2;
+			return p;
+		};
+		xy cur = parent->sprite->position;
+		if (can_place_building(parent, owner, ut, addon_pos_for(cur), false, false)) {
+			place_building(parent, get_order_type(Orders::PlaceAddon), ut, cur);
+			return true;
+		}
+		xy base = town != xy() ? town : st.ai_players[owner].town_pos;
+		if (base == xy()) base = cur;
+		for (int radius = 2; radius <= 16; radius += 2) {
+			for (int dy = -radius; dy <= radius; dy += 2) {
+				for (int dx = -radius; dx <= radius; dx += 2) {
+					if (std::abs(dx) != radius && std::abs(dy) != radius) continue;
+					xy pos = base + xy(dx * 32, dy * 32);
+					if (!is_in_map_bounds(pos)) continue;
+					pos.x = pos.x / 32 * 32 + parent->unit_type->placement_size.x / 2;
+					pos.y = pos.y / 32 * 32 + parent->unit_type->placement_size.y / 2;
+					if (!can_place_building(parent, owner, parent->unit_type, pos, false, false)) continue;
+					if (!can_place_building(parent, owner, ut, addon_pos_for(pos), false, false)) continue;
+					place_building(parent, get_order_type(Orders::PlaceAddon), ut, pos);
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// 0x466B70: what the unit already has under way for the type: a worker on its way to place it,
+	// or entries of its own build queue (units in training, eggs and larvae morphing).
+	int ai_pending_for(const unit_t* u, int type) const {
+		if (ut_worker(u)) {
+			if (u->build_queue.empty() || (int)u->build_queue.front()->id != type) return 0;
+			auto oid = u->order_type->id;
+			return oid == Orders::PlaceBuilding || oid == Orders::PlaceProtossBuilding || oid == Orders::DroneStartBuild || oid == Orders::DroneBuild;
+		}
+		int n = 0;
+		for (const unit_type_t* t : u->build_queue) if ((int)t->id == type) ++n;
+		return n;
+	}
+
+	// 0x433210 / 0x436320: units of the type owned, plus what is on its way (0x466B70).
+	int ai_pending_builds(int p, int type) const {
+		int n = 0;
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (unit_dying(u)) continue;
+			n += (int)u->unit_type->id == type ? 1 : ai_pending_for(u, type);
+		}
+		return n;
+	}
+
+	// 0x433210 for wait_build (completed only) and wait_buildstart (also what is under way, 0x466B70);
+	// both count the morphs that came from the type (table 0x4333EC, as 0x43685C).
+	int ai_wait_count(int p, int id, bool completed_only) const {
+		if (!completed_only) return ai_goal_have(p, id);
+		auto family = [&](int t) {
+			switch ((UnitTypes)id) {
+			case UnitTypes::Zerg_Hatchery: return t == id || t == (int)UnitTypes::Zerg_Lair || t == (int)UnitTypes::Zerg_Hive;
+			case UnitTypes::Zerg_Lair: return t == id || t == (int)UnitTypes::Zerg_Hive;
+			case UnitTypes::Zerg_Spire: return t == id || t == (int)UnitTypes::Zerg_Greater_Spire;
+			case UnitTypes::Zerg_Creep_Colony: return t == id || t == (int)UnitTypes::Zerg_Spore_Colony || t == (int)UnitTypes::Zerg_Sunken_Colony;
+			default: return t == id;
+			}
+		};
+		int n = 0;
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!unit_dying(u) && u_completed(u) && family((int)u->unit_type->id)) ++n;
+		}
+		return n;
+	}
+
+	// 0x436320 counts a goal over the town: the type itself, and the morphs that came from it (the jump
+	// table 0x43685C: Hatchery also counts Lair and Hive, Lair counts Hive, Spire counts Greater Spire,
+	// Creep Colony counts Spore and Sunken).
+	int ai_goal_have(int p, int id) const {
+		int have = ai_pending_builds(p, id);
+		switch ((UnitTypes)id) {
+		case UnitTypes::Zerg_Hatchery: have += ai_pending_builds(p, (int)UnitTypes::Zerg_Lair) + ai_pending_builds(p, (int)UnitTypes::Zerg_Hive); break;
+		case UnitTypes::Zerg_Lair: have += ai_pending_builds(p, (int)UnitTypes::Zerg_Hive); break;
+		case UnitTypes::Zerg_Spire: have += ai_pending_builds(p, (int)UnitTypes::Zerg_Greater_Spire); break;
+		case UnitTypes::Zerg_Creep_Colony: have += ai_pending_builds(p, (int)UnitTypes::Zerg_Spore_Colony) + ai_pending_builds(p, (int)UnitTypes::Zerg_Sunken_Colony); break;
+		default: break;
+		}
+		return have;
+	}
+
+	// 0x433410 / 0x438910: a disabled (unpowered) unit stands in a region nobody attacks and the
+	// region is not in state 3. The counter compare at 0x433417 ([0x584064] vs [0x586B24]) is not read.
+	bool ai_supply_stuck(int p) {
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || unit_dying(u) || !u_status_flag(u, unit_t::status_flag_disabled)) continue;
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid < 0) continue;
+			auto& rec = ai_regions_for(p)[rid];
+			if (rec.state == 3 || rec.enemy_ground || rec.enemy_air || (rec.flags & 0x20)) continue;
+			return true;
+		}
+		return false;
+	}
+
+	// 0x433730: a supply provider is requested (kind 3, priority 0x8C, 0x78 above 8 free) while the
+	// free supply is under 13 (half units) and the providers counted do not cover used + 13.
+	// With farms_notiming it only runs when 0x433410 finds a stuck unit.
+	void ai_town_supply(int p) {
+		race_t r = st.players[p].race;
+		int provider = r == race_t::zerg ? (int)UnitTypes::Zerg_Overlord : r == race_t::protoss ? (int)UnitTypes::Protoss_Pylon : (int)UnitTypes::Terran_Supply_Depot;
+		int hall = r == race_t::zerg ? (int)UnitTypes::Zerg_Hatchery : r == race_t::protoss ? (int)UnitTypes::Protoss_Nexus : (int)UnitTypes::Terran_Command_Center;
+		int used = (int)st.supply_used[p][(size_t)r].raw_value;
+		int avail = std::min((int)st.supply_available[p][(size_t)r].raw_value, 400);
+		int free_ = avail - used;
+		int have = ai_pending_builds(p, provider);
+		int need;
+		if (ai_supply_stuck(p)) {
+			need = have + 1;
+		} else {
+			if (free_ >= 13) return;
+			int cap = used + 13;
+			int hall_s = (int)get_unit_type((UnitTypes)hall)->supply_provided.raw_value;
+			int prov_s = (int)get_unit_type((UnitTypes)provider)->supply_provided.raw_value;
+			if (cap <= hall_s || prov_s <= 0) return;
+			need = (cap - hall_s) / prov_s + 1;
+			if (free_ && st.ai_players[p].farms_notiming) return;
+		}
+		if (need <= have) return;
+		int pri = free_ > 8 ? 0x78 : 0x8c;
+		auto& ai = st.ai_players[p];
+		if (ai.last_attacked_frame && (uint32_t)trigger_elapsed_seconds() - ai.last_attacked_frame < 30 && pri != 0x8c) return; // 0x448400
+		ai_region_request_push(p, provider, pri, 0xffff, 3);
+	}
+
+	// 0x436320: every goal of the town table with fewer units than it wants pushes one request per
+	// missing unit (worker 4, addon 7, anything else 3), then the supply check runs (0x433730).
+	void ai_town_manager(int p) {
+		auto& ai = st.ai_players[p];
+		race_t r = st.players[p].race;
+		int hall = r == race_t::zerg ? (int)UnitTypes::Zerg_Hatchery : r == race_t::protoss ? (int)UnitTypes::Protoss_Nexus : (int)UnitTypes::Terran_Command_Center;
+		for (size_t gi = 0; gi != ai.town_goals.size(); ++gi) {
+			const auto& g = ai.town_goals[gi];
+			if (g.cls) {
+				// 0x4367C1: an upgrade goal wants a level (0x4325A0: one more while it is being upgraded), a
+				// tech goal one research (0x432530).
+				int have, kind;
+				if (g.cls == 1) {
+					if (g.id >= 61) continue;
+					have = player_upgrade_level(p, (UpgradeTypes)g.id) + (st.upgrade_upgrading[p][(UpgradeTypes)g.id] ? 1 : 0);
+					kind = 5;
+				} else {
+					if (g.id >= 44) continue;
+					have = player_has_researched(p, (TechTypes)g.id) || player_is_researching(p, (TechTypes)g.id) ? 1 : 0;
+					kind = 6;
+				}
+				for (int missing = (int)g.count - have; missing > 0; --missing) ai_region_request_push(p, g.id, g.pri, (int)gi, kind);
+				continue;
+			}
+			const unit_type_t* ut = get_unit_type((UnitTypes)g.id);
+			int have = ai_goal_have(p, g.id);
+			if (g.id == 0x1e) have += ai_pending_builds(p, 5);
+			int missing = (int)g.count - have;
+			if (missing <= 0) continue;
+			int pri = g.pri;
+			if (g.id == hall && st.current_minerals[p] < 600) pri = 0x96; // 0x436615
+			int kind = ut_worker(ut) ? 4 : ut_addon(ut) ? 7 : 3;
+			while (missing-- > 0) ai_region_request_push(p, g.id, (uint8_t)pri, (int)gi, kind);
+		}
+		ai_town_supply(p);
+	}
+
+	// 0x43F990, reached every 8 (37 after frame 4500) frames: each active region asks for the
+	// strength its defence values call for, then the transport tail asks for transports.
+	void ai_region_player_main(int p) {
+		auto& recs = ai_regions_for(p);
+		auto& ai = st.ai_players[p];
+		size_t n = game_st.regions.regions.size();
+		int guarded = 0;
+		for (size_t i = 1; i < n; ++i) {
+			auto& rec = recs[i];
+			if (rec.state <= 3) continue;
+			if (rec.state == 8) { if (!ai.campaign) ai_region_attack_eval(rec); continue; }
+			if (rec.state == 4 || rec.state == 5) guarded = (int)rec.id;
+			auto& d = recs[rec.state >= 7 ? rec.partner : rec.id];
+			uint32_t have = rec.tot_b;
+			if (d.def_air && d.def_air > have) {
+				do { have += ai_region_topup(rec, d, true, (unsigned)d.def_air - have); } while (d.def_air > have);
+			}
+			have = rec.tot_a;
+			if (d.def_ground && d.def_ground > have) {
+				bool air = d.enemy_air_str != 0;
+				do { have += ai_region_topup(rec, d, air, (unsigned)d.def_ground - have); } while (d.def_ground > have);
+			}
+			if (ai.region_busy) {
+				if (ai.region_counter) --ai.region_counter;
+				ai.region_busy = false;
+			}
+		}
+		ai_region_transports(p, guarded);
+	}
+
+	// 0x43FABB-0x43FC53 (not after transports_off): a Terran with a completed Control Tower wants Dropships; a
+	// Protoss first asks for Observers until it has two (kind 8, priority 0x50) and wants Shuttles; Zerg none.
+	// With a guarded region (the last record in state 4 / 5) it asks for the missing ones up to 5 (2 for a campaign
+	// AI), priority 0x50 while it has none, else 0x32. Each request sets bit 0x40. The cost sums the tail adds to
+	// the turn's request totals (+0x00 / +0x04 / +0x08) are not modelled.
+	void ai_region_transports(int p, int guarded) {
+		auto& ai = st.ai_players[p];
+		if (ai.transports_off) return;
+		race_t r = st.players[p].race;
+		UnitTypes t;
+		if (r == race_t::terran) {
+			if (!st.completed_unit_counts[p][UnitTypes::Terran_Control_Tower]) return;
+			t = UnitTypes::Terran_Dropship;
+		} else if (r == race_t::protoss) {
+			for (int k = st.unit_counts[p][UnitTypes::Protoss_Observer]; k < 2; ++k) ai_region_request_push(p, (int)UnitTypes::Protoss_Observer, 0x50, 0, 8);
+			t = UnitTypes::Protoss_Shuttle;
+		} else return;
+		if (!guarded) return;
+		int have = st.unit_counts[p][t];
+		int want = ai.campaign ? 2 : 5;
+		uint8_t pri = have ? 0x32 : 0x50;
+		for (int k = have; k < want; ++k) {
+			ai.region_busy = true;
+			ai_region_request_push(p, (int)t, pri, guarded, 1);
+		}
+	}
+
+	void ai_region_main() {
+		if (st.ai_main_countdown) { --st.ai_main_countdown; return; }
+		st.ai_main_countdown = trigger_elapsed_seconds() < 4500 ? 7 : 37; // 4500 seconds, 0x4A2ABE
+		ai_region_main_player();
+		ai_strength_check(); // 0x4A2AE0 tail-calls 0x43E7D0 after 0x448920 and 0x435BD0
+	}
+
+	void ai_region_main_player() {
+		// 0x448920 serves one player per call, pre-incrementing the cursor [0x68FEE4].
+		int p = (int)(st.ai_main_player = (st.ai_main_player + 1) % 8);
+		if (!ai_region_computer(p) || !st.ai_players[p].active) return;
+		auto& ai = st.ai_players[p];
+		ai.main_ran = true;
+		if (ai.attack_cooldown) --ai.attack_cooldown; // 0x448969
+		if (ai.attack_no_target) --ai.attack_no_target; // 0x44898d
+		if (ai.place_fail) --ai.place_fail; // 0x448957
+		ai.requests.clear(); // 0x448890
+		ai_budget_refill(p);
+		if (trigger_elapsed_seconds() >= 10) ai_region_player_main(p); // 10 seconds, 0x4489B0
+		if (!ai.campaign) ai_town_manager(p);
+	}
+
+	// 0x43E7D0: from second 360, when no player runs a campaign script, a computer player whose military
+	// (own and allied-victory units that are neither buildings nor workers, ground strength +0x13A) is at least
+	// 6000, or any size from second 2700, and more than twice everything hostile to it (all units) goes all in
+	// (0x43E050 with 0) and gets the attack stamp (now - 160) when it has none. The "stronger than any hostile
+	// group" bit 0x200 of [0x690101] has no reader in the engine (only the unported 0x432360 / 0x435BD0 tail).
+	void ai_strength_check() {
+		uint32_t now = (uint32_t)trigger_elapsed_seconds();
+		if (now < 360) return;
+		for (int q = 0; q != 8; ++q) if (st.ai_players[q].campaign) return;
+		uint32_t ally[8] = {}, enemy[8] = {};
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || u->order_type->id == Orders::Die || u->owner >= 8) continue;
+			uint32_t sv = (uint16_t)u->ground_strength;
+			int o = u->owner;
+			if (!ut_building(u) && !ut_worker(u)) {
+				for (int q = 0; q != 8; ++q) if (o == q || st.alliances[o][q] == 2) ally[q] += sv;
+			}
+			for (int q = 0; q != 8; ++q) if (st.alliances[q][o] == 0 || st.alliances[o][q] == 0) enemy[q] += sv;
+		}
+		for (int p = 0; p != 8; ++p) {
+			auto& ai = st.ai_players[p];
+			if (!ai_region_computer(p) || !ai.active) continue; // INFERENCE: control blocks exist only for a player whose AI runs
+			if (!(ally[p] >= 6000 || now >= 2700) || !enemy[p] || ally[p] <= 2 * enemy[p]) continue;
+			ai_attack_suicide(p);
+			if (!ai.attack_frame) ai.attack_frame = now - 160;
+		}
+	}
+
+	// --- P4b: attack force, target pick, region states 1 / 2 / 8 / 9 ----------------------------
+	// The attack force of the 1.16.1 AI is the guard list of its state 8 staging region: the
+	// wanted list (attack_add) is filled by pulling guards (0x43E2E0) or by region requests
+	// (0x43E670); state 8 launches (0x43EEC0) by moving the list to the target region (state 1).
+	// Type 1 control blocks (0x462960, town unit nodes) stay the pool stand-in.
+
+	// 0x476180: the unit has a weapon (or interceptors / scarabs / a turret subunit with one).
+	bool ai_region_has_weapon(const unit_t* u) const {
+		int t = (int)u->unit_type->id;
+		if (!(t == 0x67 && !u_burrowed(u)) && u->unit_type->ground_weapon) return true;
+		if (u->unit_type->air_weapon) return true;
+		if ((t == 0x48 || t == 0x52) && unit_interceptor_count(u)) return true;
+		if ((t == 0x53 || t == 0x51) && u->reaver.inside_count) return true;
+		return u->subunit && (u->subunit->unit_type->ground_weapon || u->subunit->unit_type->air_weapon);
+	}
+
+	// 0x437250: dropship, shuttle, or an overlord with ventral sacs.
+	bool ai_region_has_transport(int p) const {
+		if (ai_owned_count(p, 0x45, true) || ai_owned_count(p, 0x0b, true)) return true;
+		return player_has_upgrade(p, UpgradeTypes::Ventral_Sacs) && ai_owned_count(p, 0x2a, true);
+	}
+
+	// 0x438FC0: what the guards of a region can do.
+	struct ai_region_caps_t { bool ground, no_ground, no_air; };
+	ai_region_caps_t ai_region_caps(const state::ai_region_t& r) const {
+		ai_region_caps_t c{false, true, true};
+		for (uint16_t ref : r.guards) {
+			const unit_t* u = ai_region_unit(ref);
+			if (!u) continue;
+			int t = (int)u->unit_type->id;
+			if (!(t == 0x67 && !u_burrowed(u)) && u->unit_type->ground_weapon) c.no_ground = false;
+			if (u->unit_type->air_weapon || (u->subunit && u->subunit->unit_type->air_weapon)) c.no_air = false;
+			if (!u_flying(u)) c.ground = true;
+		}
+		return c;
+	}
+
+	xy ai_region_centre(int id) const {
+		auto& c = game_st.regions.regions[id].center;
+		return xy((int)c.x.integer_part(), (int)c.y.integer_part());
+	}
+
+	// 0x43A790: the force of `b` is held back (true) or may fight where it is (false). Both
+	// callers pass the same record; the cross-wired no_air / no_ground tests are as read.
+	bool ai_region_a790(state::ai_region_t& a, state::ai_region_t& b) {
+		auto c = ai_region_caps(b);
+		if (c.ground && !ai_region_has_transport(a.player)) {
+			if (a.guards.empty()) return true;
+			const unit_t* head = ai_region_unit(a.guards.front());
+			if (head && (head->pathing_flags & 1)) {
+				xy bc = ai_region_centre(b.id);
+				int rid = ai_region_id_at(head->sprite->position), bid = ai_region_id_at(bc);
+				if (rid >= 0 && bid >= 0 && game_st.regions.regions[rid].group_index != game_st.regions.regions[bid].group_index) return true;
+			}
+		}
+		if (!c.no_air && !c.no_ground) return false;
+		if (a.id == b.id) return false;
+		bool ok = true;
+		ai_region_each_unit(b.id, [&](unit_t* u) {
+			if (!ok || st.alliances[a.player][ai_unit_owner(u)] != 0) return;
+			if (!u_flying(u)) { if (c.no_air) ok = false; }
+			else if (c.no_ground) ok = false;
+		});
+		return ok;
+	}
+
+	// 0x43A510: the enemy unit the force of `r` goes for: the nearest building, else the
+	// nearest unit, else the last enemy unit seen in a claimed region.
+	unit_t* ai_region_a510(state::ai_region_t& r) {
+		auto c = ai_region_caps(r);
+		if (r.guards.empty()) return nullptr;
+		const unit_t* head = ai_region_unit(r.guards.front());
+		if (!head) return nullptr;
+		int p = r.player;
+		auto& recs = ai_regions_for(p);
+		xy ctr = ai_region_centre(r.id);
+		bool transport = ai_region_has_transport(p);
+		unit_t* first = nullptr; unit_t* bu = nullptr; unit_t* gu = nullptr;
+		int bd = 0x98967f, gd = 0x98967f;
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			if (st.alliances[p][ai_unit_owner(u)] != 0) continue;
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid < 0) continue;
+			if (recs[rid].state != 0) { first = u; continue; }
+			int t = (int)u->unit_type->id;
+			if (t >= 0xc2 && t <= 0xc7) continue;
+			if (!first) first = u;
+			if (!c.ground) {
+				if (t == 0x7c || t == 0xa2 || t == 0x90 || t == 0x7d) continue;
+			} else {
+				if (!game_st.regions.regions[rid].walkable()) continue;
+				if (!transport && !is_reachable(head, u->sprite->position)) continue;
+			}
+			if (u_flying(u) ? c.no_air : c.no_ground) continue;
+			int d = xy_length(ctr - u->sprite->position);
+			if (u->status_flags & 2) { if (d < bd) { bd = d; bu = u; } }
+			else if (d < gd) { gd = d; gu = u; }
+		}
+		if (bu) return bu;
+		if (gu) return gu;
+		if (!c.ground || !first) return first;
+		int rid = ai_region_id_at(first->sprite->position);
+		if (rid < 0 || !game_st.regions.regions[rid].walkable()) return nullptr;
+		if (!transport && !is_reachable(head, first->sprite->position)) return nullptr;
+		return first;
+	}
+
+	// 0x438050: the wanted types still missing (0xe4 = met). A unit counts when it is a guard of
+	// `rec`, or (campaign only) while it is still being made; an egg counts as what it becomes.
+	a_vector<int> ai_region_missing(const state::ai_region_t& rec, bool strict) {
+		a_vector<int> buf;
+		auto& ai = st.ai_players[rec.player];
+		for (uint16_t w : ai.attack_wanted) buf.push_back((int)w - 1);
+		for (unit_t* u : ptr(st.player_units[rec.player])) {
+			if (!u->sprite || u->order_type->id == Orders::Die || ut_turret(u)) continue;
+			int t = (int)u->unit_type->id;
+			if (t == 0x1e) t = 5;
+			bool done = u_completed(u);
+			int o = (int)u->order_type->id;
+			bool making = !done || o == 0x6a || o == 0x96;
+			int count = 1;
+			if (making) {
+				if (strict) continue;
+				if ((t == 0x24 || t == 0x3b || t == 0x61) && !u->build_queue.empty()) {
+					const unit_type_t* q = u->build_queue.front();
+					t = (int)q->id;
+					if (q->flags & unit_type_t::flag_two_units_in_one_egg) count = 2;
+				}
+			}
+			if (get_unit_type((UnitTypes)t)->ai_internal & 1) continue;
+			if (!making) {
+				uint16_t ref = ai_region_ref(u);
+				if (std::find(rec.guards.begin(), rec.guards.end(), ref) == rec.guards.end()) continue;
+			}
+			for (; count; --count) {
+				for (int& b : buf) if (b == t) { b = 0xe4; break; }
+			}
+		}
+		return buf;
+	}
+
+	// 0x43E670, from 0x43F990 for a state 8 region: pull or request what the wanted list lacks.
+	void ai_region_attack_eval(state::ai_region_t& rec) {
+		auto& ai = st.ai_players[rec.player];
+		a_vector<int> miss = ai_region_missing(rec, !ai.campaign);
+		int timer = 0x3c;
+		if (!ai.campaign && (!ai.last_attacked_frame || trigger_elapsed_seconds() - ai.last_attacked_frame >= 0x1e)) timer = 0xa0;
+		for (int type : miss) {
+			if (type >= 0xe4) continue;
+			if (ai_region_pull(rec, type, timer)) continue;
+			ai.region_busy = true;
+			ai_region_request_push(rec.player, type, 0x3c, rec.id);
+			ai_region_request_ingredients(rec.player, type, 0x3c, rec.id); // 0x43E745
+		}
+	}
+
+	// 0x447090: the attack was chosen long enough ago; clears the frame when it is true.
+	bool ai_attack_timed_out(int p) {
+		auto& ai = st.ai_players[p];
+		if (!ai.attack_frame) return false;
+		if ((uint32_t)trigger_elapsed_seconds() - ai.attack_frame < (uint32_t)((ai.campaign ? 0x3c : 0) + 0x78)) return false;
+		ai.attack_frame = 0;
+		return true;
+	}
+
+	// 0x43A2E0: a guard of a state 8 / 9 region is still on its way (no enemy order target,
+	// no auto target, not yet in the region).
+	bool ai_region_force_moving(int p) {
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			auto* g = ai_region_guard_of(u);
+			if (!g || (g->state != 8 && g->state != 9)) continue;
+			if (const unit_t* t = u->order_target.unit) {
+				if (st.alliances[p][ai_unit_owner(t)] == 0) continue;
+			}
+			if (u->auto_target_unit) continue;
+			if (ai_region_id_at(u->sprite->position) != g->id) return true;
+		}
+		return false;
+	}
+
+	// 0x43DD20: every guard goes back to the region it stands in.
+	void ai_region_release_all(state::ai_region_t& r) {
+		a_vector<uint16_t> guards = r.guards;
+		for (uint16_t ref : guards) {
+			unit_t* u = ai_region_unit(ref);
+			ai_region_guard_unlink(r, ref, u);
+			if (!u) continue;
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid >= 0) ai_region_assign(&ai_regions_for(r.player)[rid], u, 1);
+		}
+	}
+
+	// The force leaves its staging region (aiscan counts it as a wave).
+	void ai_attack_launched(const state::ai_region_t& rec) {
+		if (rec.guards.empty()) return;
+		st.ai_players[rec.player].last_attack_frame = (int)st.current_frame;
+		if (trigger_tracing()) trigger_trace_sink()(format("aiscan f%d p%d WAVE units=%d\n", (int)st.current_frame, (int)rec.player, (int)rec.guards.size()));
+	}
+
+	// 0x43EEC0 (states 8 and 9).
+	void ai_region_state89(state::ai_region_t& rec) {
+		ai_region_update_strength(rec);
+		ai_region_find_enemies(rec);
+		if ((rec.flags & 0x20) && ai_region_under_strength(rec)) return;
+		auto c = ai_region_caps(rec);
+		auto& recs = ai_regions_for(rec.player);
+		bool go = (c.ground && !game_st.regions.regions[rec.id].walkable()) || ai_region_a790(rec, rec);
+		if (go) {
+			ai_region_set_state(rec, 0);
+			unit_t* u = ai_region_a510(rec);
+			if (!u) { ai_region_release_all(rec); return; }
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid < 0) return;
+			ai_attack_launched(rec);
+			ai_region_set_state(recs[rid], 9);
+			ai_region_move_list(rec, recs[rid], false, false, true);
+			return;
+		}
+		if (!ai_attack_timed_out(rec.player)) {
+			for (int t : ai_region_missing(rec, true)) if (t < 0xe4) return;
+			if (ai_region_force_moving(rec.player)) return;
+		}
+		if (rec.partner) {
+			auto& d = recs[rec.partner];
+			ai_attack_launched(rec);
+			ai_region_set_state(d, 1);
+			ai_region_move_list(rec, d, false, false, true);
+		}
+		ai_region_set_state(rec, 0);
+	}
+
+	// 0x43EE10 (states 1 and 2): the force moves on to the nearest enemy unit.
+	void ai_region_state12(state::ai_region_t& rec) {
+		ai_region_find_enemies(rec);
+		auto& recs = ai_regions_for(rec.player);
+		if (rec.guards.empty()) { ai_region_set_state(rec, 0); return; }
+		if (rec.state != 2 && rec.w0a >= 0x14) { ai_region_set_state(rec, 2); return; }
+		if (!rec.unit24) ai_region_nominate(rec);
+		if (rec.enemy_ground || rec.enemy_air) {
+			if (!ai_region_a790(rec, rec)) return;
+		}
+		unit_t* u = ai_region_a510(rec);
+		if (u) {
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid >= 0) {
+				auto& rr = recs[rid];
+				int s = rec.state;
+				ai_region_set_state(rr, s);
+				ai_region_move_list(rec, rr, false, false, true);
+			}
+		}
+		ai_region_set_state(rec, 0);
+	}
+
+	// 0x439500: every state 8 record goes idle.
+	void ai_attack_clear_states(int p) {
+		auto& recs = ai_regions_for(p);
+		for (size_t i = 1; i < recs.size(); ++i) if (recs[i].state == 8) ai_region_set_state(recs[i], 0);
+	}
+
+	// 0x43B0B0 (rush): stage an attack without the stamp (0x43ABB0); with a target staged, take the owner of the
+	// nearest hostile building to its region centre (one within 320 px of the owner found so far ends the search),
+	// drop the attack again and compare that player's completed units with the limits of the kind.
+	bool ai_rush_check(int p, xy at, int kind) {
+		auto& ai = st.ai_players[p];
+		if (ai_attack_start(p, at, false, false)) return false;
+		if (!ai.attack_region) return false;
+		const auto& rg = game_st.regions.regions[ai_regions_for(p)[ai.attack_region - 1].id];
+		xy c((int)rg.center.x.integer_part(), (int)rg.center.y.integer_part());
+		int e = -1, best = 99999999;
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || u->order_type->id == Orders::Die || !ut_building(u)) continue;
+			int o = u->owner == 11 ? (int)u->sprite->owner : (int)u->owner;
+			if (o < 0 || o >= 12 || st.alliances[p][o]) continue;
+			int d = xy_length(u->sprite->position - c);
+			if (d <= 0x140 && o == e) break;
+			if (d <= best) { best = d; e = o; }
+		}
+		if (e < 0) return false;
+		ai_attack_clear(p);
+		auto n = [&](UnitTypes t) { return st.completed_unit_counts[e][t]; };
+		auto all = [&](UnitTypes t) { return st.unit_counts[e][t]; };
+		int marines = n(UnitTypes::Terran_Marine), bunkers4 = n(UnitTypes::Terran_Bunker) * 4;
+		int a = bunkers4 > marines ? marines * 2 : bunkers4 + marines; // 0x436B60
+		int b = n(UnitTypes::Zerg_Hydralisk) + 2 * n(UnitTypes::Zerg_Sunken_Colony); // 0x436B40
+		int cz = n(UnitTypes::Zerg_Mutalisk) + 2 * n(UnitTypes::Zerg_Spore_Colony) + n(UnitTypes::Zerg_Hydralisk); // 0x436B10
+		int z = n(UnitTypes::Protoss_Zealot), ds = n(UnitTypes::Protoss_Dragoon) + n(UnitTypes::Protoss_Scout);
+		switch (kind) {
+		case 0: return !all(UnitTypes::Terran_Barracks) && !all(UnitTypes::Zerg_Spawning_Pool) && !all(UnitTypes::Protoss_Gateway);
+		case 1: return a <= 16 && b <= 10 && z <= 6;
+		case 2: return a <= 24 && cz <= 10;
+		case 3: return a <= 5 && b <= 2 && !n(UnitTypes::Zerg_Hydralisk_Den) && z <= 1;
+		case 4: return a <= 16 && b <= 10 && z <= 8;
+		case 5: return a <= 6 && b <= 6 && z <= 3;
+		case 6: return a <= 12 && n(UnitTypes::Zerg_Sunken_Colony) <= 1 && n(UnitTypes::Protoss_Dragoon) <= 1;
+		case 7: return !n(UnitTypes::Terran_Siege_Tank_Tank_Mode) && !n(UnitTypes::Zerg_Queen) && z <= 6;
+		case 8: return a <= 5 && b <= 2 && z <= 1;
+		case 9: return a <= 9 && b <= 4 && z <= 5;
+		case 10: return a <= 4 && b <= 4 && z <= 2;
+		case 11: return a <= 10 && b <= 10 && z <= 5;
+		case 12: return a <= 16 && cz <= 5 && ds <= 2;
+		case 13: return a <= 24 && cz <= 10 && ds <= 7;
+		default: return false;
+		}
+	}
+
+	// 0x45BCE4 / 0x45C0A1: wanted list, staging region and frame are dropped.
+	void ai_attack_clear(int p) {
+		auto& ai = st.ai_players[p];
+		ai.attack_wanted.clear();
+		ai.attack_region = 0;
+		ai.attack_frame = 0;
+		ai_attack_clear_states(p);
+	}
+
+	// 0x447230.
+	void ai_attack_add(int p, int count, int type) {
+		auto& ai = st.ai_players[p];
+		if (count >= 0x3f || type >= 0xe4) return;
+		for (; count; --count) {
+			if (ai.attack_wanted.size() >= 0x3f) break;
+			ai.attack_wanted.push_back((uint16_t)(type + 1));
+		}
+	}
+
+	// 0x436C90 / 0x436F00: a region of the player is in state 1, 2, 8 or 9.
+	bool ai_attack_running(int p) {
+		auto& recs = ai_regions_for(p);
+		for (size_t i = 1; i < recs.size(); ++i) {
+			int s = recs[i].state;
+			if (s == 1 || s == 2 || s == 8 || s == 9) return true;
+		}
+		return false;
+	}
+
+	// 0x438B30: regions of the player's buildings (else of any unit) are 5.
+	void ai_attack_mark_own(int p, a_vector<uint8_t>& buf) {
+		for (int pass = 0; pass != 2; ++pass) {
+			bool any = false;
+			for (unit_t* u : ptr(st.player_units[p])) {
+				if (!u->sprite || u->order_type->id == Orders::Die || ut_turret(u)) continue;
+				if (pass == 0 && !ut_building(u)) continue;
+				int rid = ai_region_id_at(u->sprite->position);
+				if (rid < 0) continue;
+				buf[rid] = 5;
+				any = true;
+			}
+			if (any) return;
+		}
+	}
+
+	// 0x439B50: regions of enemy armed units and buildings are 1.
+	void ai_attack_mark_enemy(int p, a_vector<uint8_t>& buf) {
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			if (!ai_region_has_weapon(u) && !ut_building(u)) continue;
+			if ((u->status_flags & 0x300) && !(u->detected_flags & (1u << p))) continue;
+			if (st.alliances[p][ai_unit_owner(u)] != 0) continue;
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid >= 0) buf[rid] = 1;
+		}
+	}
+
+	// 0x436D80 / 0x436CF0: flood the map from the player's regions (5, 6) towards the enemy
+	// ones (1 -> 2 -> 3, their free neighbours 4).
+	bool ai_attack_flood1(a_vector<uint8_t>& buf) {
+		a_vector<uint8_t> snap = buf;
+		bool any = false;
+		auto& rgs = game_st.regions.regions;
+		for (size_t i = 1; i < rgs.size(); ++i) {
+			if (snap[i] < 5) continue;
+			ai_region_any_neighbor(rgs[i], [&](int q) {
+				if (buf[q] == 1) { buf[q] = 2; any = true; }
+				else if (buf[q] == 0) { buf[q] = 6; any = true; }
+				return false;
+			});
+		}
+		return any;
+	}
+	void ai_attack_flood2(a_vector<uint8_t>& buf) {
+		a_vector<uint8_t> snap = buf;
+		auto& rgs = game_st.regions.regions;
+		for (size_t i = 1; i < rgs.size(); ++i) {
+			if (snap[i] != 2) continue;
+			buf[i] = 3;
+			ai_region_any_neighbor(rgs[i], [&](int q) { if (buf[q] == 0) buf[q] = 4; return false; });
+		}
+	}
+
+	// 0x437770: the own region (id + 1) that stages an attack on region `i` (buf 3). Rings of
+	// free own regions are walked up to 5 steps; `all_rings` also takes the near rings, `wide`
+	// walks through the non-walkable neighbours too.
+	unsigned ai_attack_staging(const a_vector<uint8_t>& buf, int i, int p, xy at, bool all_rings, bool wide) {
+		if (buf[i] != 3) return 0;
+		auto& rgs = game_st.regions.regions;
+		auto& recs = ai_regions_for(p);
+		size_t n = rgs.size();
+		a_vector<uint8_t> vis(n, 0);
+		vis[i] = 1;
+		for (int ring = 1; ring <= 5; ++ring) {
+			for (size_t r = 1; r < n; ++r) {
+				if (vis[r] != ring) continue;
+				auto visit = [&](int q) {
+					int s = recs[q].state;
+					if ((s == 0 || s == 4 || s == 5) && !vis[q] && buf[q] == 6) vis[q] = (uint8_t)(ring + 1);
+					return false;
+				};
+				if (wide) ai_region_any_neighbor(rgs[r], visit);
+				else for (auto* nb : rgs[r].walkable_neighbors) visit((int)nb->index);
+			}
+		}
+		static const int rings[5] = {4, 3, 5, 6, 2};
+		unsigned best_rank_region = 0, nearest = 0;
+		unsigned best_rank = 0;
+		int nearest_d = 0x5f5e0ff;
+		for (int k = 0; k != 5; ++k) {
+			if (!all_rings && rings[k] < 4) continue;
+			for (size_t r = 1; r < n; ++r) {
+				if (recs[r].flags & 0x20) continue;
+				if (vis[r] != rings[k]) continue;
+				unsigned rank = (unsigned)(uint16_t)rgs[r].tile_count;
+				if (rank > best_rank) { best_rank_region = (unsigned)r + 1; best_rank = rank; }
+				if (rank >= 0x3c) {
+					int d = xy_length(ai_region_centre((int)r) - at);
+					if (d < nearest_d) { nearest = (unsigned)r + 1; nearest_d = d; }
+				}
+			}
+			if (nearest) return nearest;
+		}
+		return st.ai_players[p].campaign ? best_rank_region : 0;
+	}
+
+	// 0x438980: of the candidate regions the one nearest the player's town, preferring one with
+	// little enemy strength within 0x200.
+	size_t ai_attack_nearest(int p, const a_vector<int>& ids) {
+		auto& ai = st.ai_players[p];
+		if (ai.town_pos == xy()) return 0;
+		xy town = ai.town_pos;
+		int bd = 0x5f5e0ff; unsigned bv = 0x5f5e0ff; size_t bk = 0;
+		for (size_t k = 0; k != ids.size(); ++k) {
+			xy c = ai_region_centre(ids[k]);
+			int d = xy_length(town - c);
+			if (d > bd + 0x280) continue;
+			unsigned sa = 0, sb = 0;
+			rect bb{xy(c.x - 0x200, c.y - 0x200), xy(c.x + 0x200, c.y + 0x200)};
+			for (unit_t* u : find_units_noexpand(bb)) {
+				if (st.alliances[p][ai_unit_owner(u)] != 0) continue;
+				sa += (uint16_t)u->ground_strength;
+				sb += (uint16_t)u->air_strength;
+			}
+			unsigned v = std::max(sa, sb);
+			if (v < bv || d + 0x280 < bd) { bd = d; bv = v; bk = k; }
+		}
+		return bk;
+	}
+
+	// 0x4399D0: pick the attack target region among those 0x437770 stages, mark its staging
+	// region 8 and remember it. Returns true when one was found.
+	bool ai_attack_pick(int p, const a_vector<uint8_t>& buf, xy at, bool all_rings, bool wide, bool stamp) {
+		auto& ai = st.ai_players[p];
+		a_vector<int> ids, stage;
+		size_t n = game_st.regions.regions.size();
+		for (size_t i = 1; i < n; ++i) {
+			unsigned s = ai_attack_staging(buf, (int)i, p, at, all_rings, wide);
+			if (!s) continue;
+			ids.push_back((int)i);
+			stage.push_back((int)s - 1);
+		}
+		if (ids.empty()) return false;
+		size_t idx;
+		if (ids.size() == 1) idx = 0;
+		else if (ai.campaign) idx = (size_t)lcg_rand(0x38) % ids.size();
+		else idx = ai_attack_nearest(p, ids);
+		if (stamp || !ai.attack_frame) ai.attack_frame = (uint32_t)trigger_elapsed_seconds();
+		int S = stage[idx];
+		ai.attack_region = (uint16_t)(S + 1);
+		auto& rs = ai_regions_for(p)[S];
+		ai_region_set_state(rs, 8);
+		rs.partner = (uint16_t)ids[idx];
+		return true;
+	}
+
+	// 0x43ABB0 (attack_prepare / attack_do / quick_attack): returns the value the script
+	// sees; false (attack_do waits and tries again) while a target has just been staged.
+	bool ai_attack_start(int p, xy at, bool stamp, bool both) {
+		auto& ai = st.ai_players[p];
+		if (ai.attack_no_target) return true;
+		auto& recs = ai_regions_for(p);
+		if (ai.attack_region) return recs[ai.attack_region - 1].state != 8;
+		a_vector<uint8_t> buf(game_st.regions.regions.size(), 0);
+		ai_attack_mark_own(p, buf);
+		ai_attack_mark_enemy(p, buf);
+		if (ai_attack_flood1(buf)) { do { ai_attack_flood2(buf); } while (ai_attack_flood1(buf)); }
+		bool air = !ai.attack_wanted.empty();
+		for (uint16_t w : ai.attack_wanted) if (!(get_unit_type((UnitTypes)(w - 1))->flags & unit_type_t::flag_flyer)) { air = false; break; }
+		if (ai_attack_pick(p, buf, at, false, air, stamp)) return false;
+		if (ai_attack_pick(p, buf, at, true, air, stamp)) return false;
+		if (both && !air) {
+			if (ai_attack_pick(p, buf, at, false, true, stamp)) return false;
+			if (ai_attack_pick(p, buf, at, true, true, stamp)) return false;
+			ai.attack_no_target = 1;
+		}
+		return true;
+	}
+
+	// 0x43E050 with a zero flag (send_suicide 0): every military unit that is not already on
+	// an attack becomes a guard of one fresh staging region.
+	void ai_attack_suicide(int p) {
+		auto& ai = st.ai_players[p];
+		if (ai.attack_cooldown) return;
+		state::ai_region_t* sr = nullptr;
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die) continue;
+			auto* g = ai_region_guard_of(u);
+			if (!g && !ai_region_pool_unit(u, p)) continue;
+			if (unit_provides_space(u)) continue;
+			if ((u->status_flags & 0x20) && !ai.campaign) continue;
+			int rid = ai_region_id_at(u->sprite->position);
+			if (rid < 0) continue;
+			if (!g) ai_region_assign(&ai_regions_for(p)[rid], u, 1);
+			g = ai_region_guard_of(u);
+			if (g && (g->state == 1 || g->state == 8 || g->state == 9 || g->state == 2)) continue;
+			if (!sr) {
+				ai.attack_wanted.clear();
+				ai.attack_region = 0;
+				ai_attack_clear_states(p);
+				if (ai_attack_start(p, u->sprite->position, true, false)) continue;
+				ai.attack_cooldown = 0x18;
+				sr = &ai_regions_for(p)[ai.attack_region - 1];
+			}
+			ai_region_release(u, false);
+			ai_region_assign(sr, u, 1);
+		}
+	}
+
+	// 0x43D350: a region that needs defenders asks its best neighbour to send some (state 7).
+	void ai_region_state3(state::ai_region_t& r) {
+		bool melee = !st.ai_players[r.player].campaign;
+		ai_region_update_strength(r);
+		ai_region_find_enemies(r);
+		if (!r.enemy_ground && !r.enemy_air && !(r.flags & 0x40)) {
+			ai_region_decay(r.def_air, melee);
+			ai_region_decay(r.def_ground, melee);
+		}
+		auto& recs = ai_regions_for(r.player);
+		auto& rgs = game_st.regions.regions;
+		auto& rg = rgs[r.id];
+		a_vector<int> nbs;
+		if (rg.flags == 0x1ffd) ai_region_any_neighbor(rg, [&](int n) { nbs.push_back(n); return false; });
+		else for (auto* nb : rg.walkable_neighbors) nbs.push_back((int)nb->index);
+		for (int id : nbs) if (recs[id].state == 7 && recs[id].partner == r.id) return;
+		auto& ai = st.ai_players[r.player];
+		bool has_town = ai.town_pos != xy();
+		int town_region = has_town ? ai_region_id_at(ai.town_pos) : -1;
+		state::ai_region_t* c1 = nullptr; state::ai_region_t* c2 = nullptr;
+		unsigned b1 = 0, b2 = 0;
+		for (int id : nbs) {
+			auto& q = recs[id];
+			if (q.enemy_ground || q.enemy_air) continue;
+			if (q.state == 0) { if (st.ai_players[q.player].campaign) continue; }
+			else if (q.state != 5 && q.state != 4) continue;
+			if (town_region >= 0 && !ai_region_path_clear(r.player, town_region, id)) continue;
+			unsigned rank = (unsigned)rgs[id].tile_count;
+			if (rank > b1) { b1 = rank; c1 = &q; }
+			else if (rank > b2) { b2 = rank; c2 = &q; }
+		}
+		state::ai_region_t* pick = c2 ? c2 : c1;
+		if (pick) {
+			pick->partner = r.id;
+			ai_region_set_state(*pick, 7);
+		}
+	}
+
+	// 0x43F020: a region sending reinforcements to its partner.
+	void ai_region_state7(state::ai_region_t& r) {
+		ai_region_update_strength(r);
+		ai_region_find_enemies(r);
+		if ((r.flags & 0x20) && ai_region_under_strength(r)) return;
+		auto& recs = ai_regions_for(r.player);
+		auto& d = recs[r.partner];
+		if (r.timer06 != 0x32 && !r.enemy_ground && !r.enemy_air && !d.enemy_ground && !d.enemy_air) r.timer06 = 0x32;
+		if (ai_region_enemy_present(r)) { ai_region_set_state(r, 6); return; }
+		if (r.retry < 10) {
+			++r.retry;
+			if (r.str_b < d.def_air || r.str_a < d.def_ground) return;
+		}
+		ai_region_set_state(d, 6);
+		ai_region_move_list(r, d, true, true, true);
+		ai_region_set_state(r, 5);
+		d.countdown = 5;
+	}
+
+	// 0x43FC60 per-record tick (states 1, 2, 8, 9 are P4).
+	void ai_region_tick(int player, size_t index) {
+		auto& r = st.ai_regions[player][index];
+		r.flags &= ~0x04;
+		if (r.countdown) --r.countdown;
+		bool melee = !st.ai_players[player].campaign;
+		switch (r.state) {
+		case 0: // 0x43B050
+			ai_region_update_strength(r);
+			if (!(r.flags & 0x40)) { ai_region_decay(r.def_air, melee); ai_region_decay(r.def_ground, melee); }
+			break;
+		case 4: case 5: // 0x43D550
+			ai_region_update_strength(r);
+			ai_region_find_enemies(r);
+			if (ai_region_enemy_present(r)) ai_region_set_state(r, 6);
+			if (!(r.flags & 0x40)) { ai_region_decay(r.def_air, melee); ai_region_decay(r.def_ground, melee); }
+			break;
+		case 6: ai_region_state6(r); break;
+		case 3: ai_region_state3(r); break;
+		case 7: ai_region_state7(r); break;
+		case 1: case 2: if (!melee) break; ai_region_state12(r); break;
+		case 8: case 9: if (!melee) break; ai_region_state89(r); break;
+		default: break;
+		}
+	}
+
+	// 0x444100: path length in tiles between two points (9999 across region groups, the polyline
+	// through the intermediate region centres otherwise).
+	int ai_path_tiles(int x1, int y1, int x2, int y2) {
+		int a = ai_region_id_at(xy(x1, y1)), b = ai_region_id_at(xy(x2, y2));
+		if (a < 0 || b < 0) return 0x270f;
+		auto& rgs = game_st.regions.regions;
+		auto straight = [&]() { int d = xy_length(xy(x1, y1) - xy(x2, y2)); return (d + (d < 0 ? 31 : 0)) >> 5; };
+		if (a == b) return straight();
+		if (rgs[a].group_index != rgs[b].group_index) return 0x270f;
+		pathfinder pf;
+		pf.source_region = &rgs[a];
+		pf.destination_region = &rgs[b];
+		pf.source = xy(x1, y1);
+		pf.destination = xy(x2, y2);
+		if (!pathfinder_find_long_path(pf)) return 0x270f;
+		size_t n = pf.long_path.size();
+		if (n <= 2) return straight();
+		xy prev = xy(x1, y1);
+		int total = 0;
+		for (size_t i = 1; i + 1 < n; ++i) {
+			xy c = ai_region_centre((int)pf.long_path[i]->index);
+			total += xy_length(prev - c);
+			prev = c;
+		}
+		total += xy_length(prev - xy(x2, y2));
+		return (int)((unsigned)total >> 5);
+	}
+
+	static bool ai_base_mineral(const unit_t* u) {
+		return u->unit_type->id >= UnitTypes::Resource_Mineral_Field && u->unit_type->id <= UnitTypes::Resource_Mineral_Field_Type_3;
+	}
+
+	// 0x445820: the resource container `u` (not yet in a base, grp 0) belongs to a base at `c` whose
+	// search box is the given one (same region group and height, within 0x380 / 0x280 for minerals,
+	// path distance within 0x1c / 0x14).
+	bool ai_base_res_fits(const unit_t* u, uint8_t grp, xy c, int minx, int miny, int maxx, int maxy) {
+		if (!ut_resource(u) || grp) return false;
+		xy p = u->sprite->position;
+		if (p.x < minx || p.x > maxx || p.y < miny || p.y > maxy) return false;
+		int ra = ai_region_id_at(p), rb = ai_region_id_at(c);
+		if (ra < 0 || rb < 0 || game_st.regions.regions[ra].group_index != game_st.regions.regions[rb].group_index) return false;
+		if (get_ground_height_at(p) != get_ground_height_at(c)) return false;
+		bool mineral = ai_base_mineral(u);
+		if (xy_length(c - p) > (mineral ? 0x280 : 0x380)) return false;
+		return ai_path_tiles(c.x, c.y, p.x, p.y) <= (mineral ? 0x14 : 0x1c);
+	}
+
+	// 0x445930: the first base record a unit belongs to (a resource container or a depot), 0 = none.
+	size_t ai_base_of_unit(const unit_t* u) {
+		bool mineral = ai_base_mineral(u);
+		xy p = u->sprite->position;
+		int ra = ai_region_id_at(p);
+		if (ra < 0) return 0;
+		auto& rgs = game_st.regions.regions;
+		for (size_t i = 1; i <= st.ai_base_count; ++i) {
+			auto& r = st.ai_bases[i];
+			xy c(r.x, r.y);
+			if (xy_length(c - p) > (mineral ? 0x280 : 0x380)) continue;
+			int rb = ai_region_id_at(c);
+			if (rb < 0 || rgs[ra].group_index != rgs[rb].group_index) continue;
+			if (get_ground_height_at(p) != get_ground_height_at(c)) continue;
+			if (ai_path_tiles(r.x, r.y, p.x, p.y) <= (mineral ? 0x14 : 0x1c)) return i;
+		}
+		return 0;
+	}
+
+	// 0x446350 / 0x445E80: the base location table (record 0 unused). Records 1.. are the start
+	// locations, then clusters of resource containers (at most 249 records).
+	void ai_bases_build() {
+		st.ai_bases_ready = true;
+		st.ai_bases.assign(250, state::ai_base_t{});
+		st.ai_base_count = 0;
+		auto& B = st.ai_bases;
+		for (int p = 0; p != 8; ++p) {
+			xy s = game_st.start_locations[(size_t)p];
+			if (s.x == 0 && s.y == 0) continue;
+			auto& r = B[++st.ai_base_count];
+			r.x = (int16_t)s.x; r.y = (int16_t)s.y; r.f6 = 1;
+			int c = st.players[p].controller;
+			if (c == player_t::controller_computer_game || c == player_t::controller_occupied) r.f7 |= 1;
+		}
+		a_vector<unit_t*> us;
+		for (unit_t* u : ptr(st.visible_units)) us.push_back(u);
+		size_t n = us.size();
+		a_vector<uint8_t> buf(n, 0), grp(n, 0);
+		for (size_t i = 0; i != n; ++i) {
+			unit_t* u = us[i];
+			if (!u->sprite || u->order_type->id == Orders::Die || !ut_resource(u)) continue;
+			bool mineral = ai_base_mineral(u);
+			buf[i] = mineral ? 1 : 2;
+			size_t b = ai_base_of_unit(u);
+			if (!b) continue;
+			auto& r = B[b];
+			if (mineral) { r.min_sum += (uint16_t)u->building.resource.resource_count; ++r.minerals; buf[i] = 3; }
+			else { r.gas_sum += (uint16_t)u->building.resource.resource_count; ++r.geysers; buf[i] = 4; }
+			grp[i] = (uint8_t)b;
+		}
+		for (int mode = 2; mode != 0; --mode) {
+			struct cand { int minx, miny, maxx, maxy; unsigned score; size_t unit; };
+			a_vector<cand> list;
+			for (size_t i = 0; i != n; ++i) {
+				if (buf[i] != mode) continue;
+				xy p = us[i]->sprite->position;
+				cand e{p.x - 0x3c0, p.y - 0x3c0, p.x + 0x3c0, p.y + 0x3c0, 1, i};
+				for (size_t j = 0; j != n; ++j) {
+					if (!ai_base_res_fits(us[j], grp[j], p, e.minx, e.miny, e.maxx, e.maxy)) continue;
+					unsigned k = (uint16_t)us[j]->building.resource.resource_count / 1000 + 1;
+					e.score += k > 4 ? 4 : k;
+				}
+				list.push_back(e);
+			}
+			for (size_t it = 0; it != list.size(); ++it) {
+				size_t best = 0;
+				for (size_t k = 1; k < list.size(); ++k) if (list[k].score > list[best].score) best = k;
+				cand& e = list[best];
+				e.score = 0;
+				xy c = us[e.unit]->sprite->position;
+				unsigned cnt = 0, sx = 0, sy = 0;
+				for (size_t j = 0; j != n; ++j) {
+					if (!ai_base_res_fits(us[j], grp[j], c, e.minx, e.miny, e.maxx, e.maxy)) continue;
+					sx += (unsigned)us[j]->sprite->position.x; sy += (unsigned)us[j]->sprite->position.y; ++cnt;
+				}
+				if (!cnt) continue;
+				if (st.ai_base_count >= 0xf9) return;
+				auto& r = B[++st.ai_base_count];
+				unsigned ax = sx / cnt, ay = sy / cnt;
+				// 0x4447D0: the nearest unassigned mineral within 0x14 tiles of the mean, else the seed.
+				size_t anchor = e.unit;
+				int bd = 0x5f5e0ff;
+				for (size_t j = 0; j != n; ++j) {
+					if (buf[j] != 1) continue;
+					int d = ai_path_tiles((int)ax, (int)ay, us[j]->sprite->position.x, us[j]->sprite->position.y);
+					if (d > bd || d > 0x14) continue;
+					bd = d; anchor = j;
+				}
+				xy a = us[anchor]->sprite->position;
+				r.x = (int16_t)a.x; r.y = (int16_t)a.y;
+				int minx = a.x, maxx = a.x, miny = a.y, maxy = a.y;
+				e.minx = a.x - 0x3c0; e.miny = a.y - 0x3c0; e.maxx = a.x + 0x3c0; e.maxy = a.y + 0x3c0;
+				e.unit = anchor;
+				for (size_t j = 0; j != n; ++j) {
+					if (!ai_base_res_fits(us[j], grp[j], a, e.minx, e.miny, e.maxx, e.maxy)) continue;
+					unsigned amount = (uint16_t)us[j]->building.resource.resource_count;
+					if (buf[j] == 1) { buf[j] = 3; ++r.minerals; r.min_sum += amount; }
+					else if (buf[j] == 2) { buf[j] = 4; ++r.geysers; r.gas_sum += amount; }
+					else continue;
+					grp[j] = (uint8_t)st.ai_base_count;
+					xy q = us[j]->sprite->position;
+					minx = std::min(minx, q.x); maxx = std::max(maxx, q.x);
+					miny = std::min(miny, q.y); maxy = std::max(maxy, q.y);
+				}
+				r.x = (int16_t)((minx + maxx) / 2);
+				r.y = (int16_t)((miny + maxy) / 2);
+			}
+		}
+	}
+
+	// 0x443A20 (melee): the base record among 1..8 nearest the player's start location (ties: the later).
+	size_t ai_base_nearest_start(int p) const {
+		xy s = game_st.start_locations[(size_t)p];
+		size_t best = 0;
+		int bd = 0x5f5e0ff;
+		for (size_t i = 1; i <= 8; ++i) {
+			auto& r = st.ai_bases[i];
+			int d = xy_length(xy(r.x, r.y) - s);
+			if (d <= bd) { best = i; bd = d; }
+		}
+		return best;
+	}
+
+	// 0x437F20: every type of the wanted list is met by a unit the AI controls that is completed,
+	// not a turret, not morphing and not on an enemy-targeting order. INFERENCE: "has a control
+	// block" (+0x134) is a region guard or a pool unit.
+	bool ai_attack_force_ready(int p) {
+		auto& ai = st.ai_players[p];
+		a_vector<int> buf;
+		for (uint16_t w : ai.attack_wanted) buf.push_back((int)w - 1);
+		for (unit_t* u : ptr(st.player_units[p])) {
+			if (!u->sprite || u->order_type->id == Orders::Die || ut_turret(u)) continue;
+			int t = (int)u->unit_type->id;
+			if (t == 0x1e) t = 5;
+			if (get_unit_type((UnitTypes)t)->ai_internal & 1) continue;
+			if (!u_completed(u)) continue;
+			int o = (int)u->order_type->id;
+			if (o == 0x6a || o == 0x96 || u->order_type->targets_enemies) continue;
+			if (!ai_region_guard_of(u) && !ai_region_pool_unit(u, p)) continue;
+			for (int& b : buf) if (b == t) { b = 0xe4; break; }
+		}
+		for (int b : buf) if (b != 0xe4) return false;
+		return true;
+	}
+
+	// 0x4450E0: enemy strength along the region path (0x5f5e0ff across groups, 0x5f5e100 without a
+	// path). `stage` is the region 3 steps before the first one holding enemy strength, `target` that region.
+	unsigned ai_attack_path_cost(int p, int own, int dst, int& target, int& stage) {
+		auto& rgs = game_st.regions.regions;
+		auto& recs = ai_regions_for(p);
+		auto str = [&](int r) { return (unsigned)recs[(size_t)r].enemy_air_str + recs[(size_t)r].enemy_gnd_str; };
+		stage = own;
+		target = dst;
+		if (own == dst) return str(own);
+		if (rgs[own].group_index != rgs[dst].group_index) return 0x5f5e0ff;
+		pathfinder pf;
+		pf.source_region = &rgs[own];
+		pf.destination_region = &rgs[dst];
+		pf.source = ai_region_centre(own);
+		pf.destination = ai_region_centre(dst);
+		if (!pathfinder_find_long_path(pf)) return 0x5f5e100;
+		size_t n = pf.long_path.size();
+		if (n <= 2) return str(dst) + str(own);
+		unsigned total = 0;
+		for (size_t i = 0; i != n; ++i) {
+			int r = (int)pf.long_path[i]->index;
+			unsigned s = str(r);
+			if (target == dst) {
+				if (i >= 3) {
+					int q = (int)pf.long_path[i - 3]->index;
+					if ((uint16_t)rgs[q].tile_count >= 0x3c) stage = q;
+				}
+				if (s) target = r;
+			}
+			total += s;
+		}
+		return total;
+	}
+
+	// 0x445BA0: the enemy depot's base to attack from the region of the player's start base.
+	// Returns the target region (0x9c4 = none); `stage` receives the staging region.
+	int ai_attack_enemy_base(int p, int own, int& stage) {
+		xy oc = ai_region_centre(own);
+		int out_stage = 0x9c4, out_target = 0x9c4, best_owner = -1;
+		unsigned best_path = 0x5f5e0ff, best_euclid = 0x5f5e0ff;
+		size_t best_base = 0;
+		unsigned count = 0;
+		for (unit_t* u : ptr(st.visible_units)) {
+			if (!u->sprite || !ut_resource_depot(u)) continue;
+			if (st.alliances[p][ai_unit_owner(u)] != 0) continue;
+			size_t b = ai_base_of_unit(u);
+			if (!b) continue;
+			++count;
+			auto& br = st.ai_bases[b];
+			unsigned euclid = (unsigned)xy_length(oc - xy(br.x, br.y));
+			int breg = ai_region_id_at(xy(br.x, br.y));
+			if (breg < 0) continue;
+			int tg, sg;
+			unsigned d = ai_attack_path_cost(p, own, breg, tg, sg);
+			if (d == 0x5f5e100) continue;
+			bool take;
+			if (d == 0x5f5e0ff) take = euclid < best_euclid;
+			else if (best_owner == (int)u->owner) take = d <= best_path;
+			else take = euclid < best_euclid;
+			if (!take) continue;
+			best_owner = (int)u->owner;
+			out_target = tg; out_stage = sg;
+			best_path = d; best_euclid = euclid; best_base = b;
+		}
+		stage = out_stage;
+		if (count < 2 && best_path > 0x3e8 && trigger_elapsed_seconds() < 0x5dc && best_base && st.ai_bases[best_base].f6) return 0x9c4;
+		return out_target;
+	}
+
+	// 0x43B9E0: a melee computer whose script asked for target_expansion and has attacks left
+	// picks the enemy base to hit once its wanted force stands ready and no attack is running.
+	void ai_attack_expansion(int p) {
+		auto& ai = st.ai_players[p];
+		if (!ai.attack_budget || !ai.target_expansion) return;
+		if (!ai_attack_force_ready(p) || ai_attack_running(p)) return;
+		size_t b = ai_base_nearest_start(p);
+		auto& br = st.ai_bases[b];
+		int own = ai_region_id_at(xy(br.x, br.y));
+		if (own < 0) return;
+		int stage;
+		int target = ai_attack_enemy_base(p, own, stage);
+		if (target == 0x9c4 || stage == 0x9c4) return;
+		ai.attack_region = (uint16_t)(stage + 1);
+		ai.attack_frame = (uint32_t)trigger_elapsed_seconds();
+		auto& rs = ai_regions_for(p)[(size_t)stage];
+		ai_region_set_state(rs, 8);
+		rs.partner = (uint16_t)target;
+		ai.target_expansion = false;
+		if (ai.attack_budget) --ai.attack_budget;
+	}
+
+	// 0x43FD80: 333 (player, region) slots per frame over a 2500-record capacity per player.
+	void ai_region_driver() {
+		if (!st.ai_bases_ready && ai_region_any_computer()) ai_bases_build();
+		size_t count = game_st.regions.regions.size();
+		uint32_t& player = st.ai_region_cursor_player;
+		uint32_t& region = st.ai_region_cursor_region;
+		for (int n = 0x14d; n != 0; --n) {
+			if (region < count && player < 8 && ai_region_computer((int)player)) {
+				ai_regions_for((int)player);
+				ai_region_tick((int)player, region);
+			}
+			if (++region == 0x9c4) {
+				region = 1;
+				if (++player == 8) player = 0;
+				ai_region_sweep_reset(); // 0x43FE01
+				if (ai_region_computer((int)player) && !st.ai_players[player].campaign) ai_attack_expansion((int)player);
 			}
 		}
 	}
@@ -24529,10 +28636,15 @@ struct state_functions {
 			for (size_t i = 0; i != ai.threads.size(); ++i) {
 				auto& th = ai.threads[i];
 				if (!th.active) continue;
-				if ((int)st.current_frame >= th.wait_until_frame) ai_interpret_thread(owner, th);
+				if ((int)st.current_frame < th.wait_until_frame) continue;
+				if (th.kill) { th.active = false; continue; }
+				ai_interpret_thread(owner, th);
 			}
 			if (st.current_frame % 30 == (uint32_t)owner * 3) ai_manage(owner);
 		}
+		// BW runs 0x43FD80 right after the script threads (0x45CBD0), before 0x445610.
+		ai_region_driver();
+		ai_region_main(); // 0x4A2A40 -> 0x448920 -> 0x43F990
 	}
 
 	void execute_trigger(execute_trigger_struct& ets, int owner, running_trigger& rt, const trigger& t) {
@@ -25275,6 +29387,8 @@ struct game_load_functions : state_functions {
 		st.trigger_cp = -1;
 		st.eud_str.clear();
 		st.eud_str_delta = 0;
+		st.eud_rejected = st.eud_reject_done = false;
+		st.eud_reject_addr = 0;
 		st.eud_req.clear();
 		st.eud_req_idx.clear();
 		game_st.eud_flingy_types.clear();
@@ -25292,6 +29406,17 @@ struct game_load_functions : state_functions {
 		st.leaderboard = {};
 		st.next_scenario_string = 0;
 		st.ai_players = {};
+		st.ai_regions = {};
+		st.ai_region_cursor_player = 0;
+		st.ai_region_cursor_region = 0;
+		st.ai_reach = {};
+		st.ai_reach_frame = {};
+		st.ai_reach_src = {};
+		st.ai_main_countdown = 0x3c;
+		st.ai_main_player = 0;
+		st.ai_bases_ready = false;
+		st.ai_base_count = 0;
+		st.ai_bases.clear();
 
 		st.supply_used = {};
 		st.supply_available = {};
@@ -25392,6 +29517,12 @@ struct game_load_functions : state_functions {
 
 		game_st.triggers.clear();
 		game_st.eud_triggers = false;
+		game_st.trig_raw.clear();
+		game_st.eud_any = false;
+		game_st.eud_node_trig.clear();
+		game_st.eud_list_first = {};
+		game_st.eud_list_count = {};
+		game_st.location_string_ids.clear();
 
 		st.prev_bullet_source_unit = nullptr;
 		st.consider_collision_with_unit_bug = nullptr;
@@ -27103,6 +31234,7 @@ struct game_load_functions : state_functions {
 				unit_t* u = create_initial_unit(unit_type, {x, y}, owner);
 
 				if (!u) continue;
+				u->map_placed = true;
 
 				hp_percent = std::min(hp_percent, 100);
 				shield_percent = std::min(shield_percent, 100);
@@ -27188,8 +31320,10 @@ struct game_load_functions : state_functions {
 				int top = r.get<int32_t>();
 				int right = r.get<int32_t>();
 				int bottom = r.get<int32_t>();
-				a_string name = get_map_string(r.get<uint16_t>());
+				uint16_t name_id = r.get<uint16_t>();
+				a_string name = get_map_string(name_id);
 				game_st.location_names.push_back(name);
+				game_st.location_string_ids.push_back(name_id);
 				int elevation_flags = r.get<uint16_t>();
 				st.locations.emplace_back();
 				auto& loc = st.locations.back();
@@ -27201,6 +31335,7 @@ struct game_load_functions : state_functions {
 		tag_funcs["TRIG"] = [&](data_reader_le r) {
 			int source_index = 0;
 			while (r.left()) {
+				const uint8_t* raw = (const uint8_t*)r.ptr;
 				game_st.triggers.emplace_back();
 				auto& t = game_st.triggers.back();
 				t.source_index = source_index++;
@@ -27216,6 +31351,7 @@ struct game_load_functions : state_functions {
 					c.flags = r.get<uint8_t>();
 					c.unk = r.get<uint16_t>();
 					if (c.type == 15 && (c.unit_id >= 228 || c.group >= 27 || c.unk == 0x4353)) game_st.eud_triggers = true;
+					if (c.type == 15 && (c.unit_id >= 228 || (uint32_t)c.group >= 27 || c.unk == 0x4353)) game_st.eud_any = true;
 				}
 				for (size_t i = 0; i != 64; ++i) {
 					auto& a = t.actions[i];
@@ -27232,6 +31368,7 @@ struct game_load_functions : state_functions {
 					a.unk = r.get<uint8_t>();
 					a.maskflag = r.get<uint16_t>();   // SC:R masked Set Deaths: 'SC' (mask in location)
 					if (a.type == 45 && (a.extra_n >= 228 || a.group_n >= 27 || a.maskflag == 0x4353)) game_st.eud_triggers = true;
+					if (a.type == 45 && (a.extra_n >= 228 || (uint32_t)a.group_n >= 27 || a.maskflag == 0x4353)) game_st.eud_any = true;
 				}
 				t.execution_flags = r.get<uint32_t>();
 
@@ -27241,6 +31378,7 @@ struct game_load_functions : state_functions {
 					if (!enabled_for_any && t.enabled[i]) enabled_for_any = true;
 				}
 				if (!enabled_for_any) game_st.triggers.pop_back();
+				else game_st.trig_raw.insert(game_st.trig_raw.end(), raw, raw + 2400);
 			}
 			// Repeated TRIG chunks stack; re-register all, as appending may have moved earlier triggers.
 			for (auto& v : st.running_triggers) v.clear();
@@ -27265,6 +31403,13 @@ struct game_load_functions : state_functions {
 					rt.t = &t;
 					rt.flags = t.execution_flags;
 				}
+			}
+			// eudplib runtime: the same per-player copies, as 1.16.1 trigger list nodes
+			game_st.eud_node_trig.clear();
+			for (int i = 0; i != 8; ++i) {
+				game_st.eud_list_first[i] = (uint32_t)game_st.eud_node_trig.size();
+				for (auto& rt : st.running_triggers[i]) game_st.eud_node_trig.push_back((uint32_t)(rt.t - game_st.triggers.data()));
+				game_st.eud_list_count[i] = (uint32_t)game_st.eud_node_trig.size() - game_st.eud_list_first[i];
 			}
 			if (trigger_tracing()) {
 				trigger_trace_sink()(format("trace: TRIG parsed %d triggers\n", (int)game_st.triggers.size()));
