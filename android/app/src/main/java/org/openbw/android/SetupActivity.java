@@ -4097,13 +4097,12 @@ public class SetupActivity extends Activity {
             {"4. The Jacobs Installation", "campaign/terran/terran04"},
             {"5. Revolution", "campaign/terran/terran05"},
             {"6. Norad II", "campaign/terran/terran06"},
-            {"7. The Trump Card", "campaign/terran/terran07"},
-            {"8. The Big Push", "campaign/terran/terran08"},
-            {"9. New Gettysburg", "campaign/terran/terran09"},
-            {"10. The Hammer Falls", "campaign/terran/terran10"},
+            {"7. The Trump Card", "campaign/terran/terran08"},
+            {"8. The Big Push", "campaign/terran/terran09"},
+            {"9. New Gettysburg", "campaign/terran/terran11"},
+            {"10. The Hammer Falls", "campaign/terran/terran12"},
         }));
         eps.add(new Episode(S.t("Zerg — Overmind (II epizodas)"), new String[][]{
-            {S.t("Mokymai"), "campaign/zerg/tutorial"},
             {"1. Among the Ruins", "campaign/zerg/zerg01"},
             {"2. Egression", "campaign/zerg/zerg02"},
             {"3. The New Dominion", "campaign/zerg/zerg03"},
@@ -4116,7 +4115,6 @@ public class SetupActivity extends Activity {
             {"10. Full Circle", "campaign/zerg/zerg10"},
         }));
         eps.add(new Episode(S.t("Protoss — The Fall (III epizodas)"), new String[][]{
-            {S.t("Mokymai"), "campaign/protoss/tutorial"},
             {"1. First Strike", "campaign/protoss/protoss01"},
             {"2. Into the Flames", "campaign/protoss/protoss02"},
             {"3. Higher Ground", "campaign/protoss/protoss03"},
@@ -4418,12 +4416,11 @@ public class SetupActivity extends Activity {
         m.put("campaign/terran/terran04", "Now allied with Arcturus Mengsk's Sons of Korhal, infiltrate a locked-down Confederate research facility. Fight through indoor corridors to seize the classified data hidden inside.");
         m.put("campaign/terran/terran05", "Rescue Sarah Kerrigan and rally the colonists of Antiga Prime to the rebellion. Defend the uprising against Confederate forces while Mengsk turns the world to his cause.");
         m.put("campaign/terran/terran06", "General Duke has crash-landed deep in Zerg territory and is broadcasting a rescue signal. Break through and keep the downed Norad II battlecruiser alive until Duke is secured.");
-        m.put("campaign/terran/terran07", "With Duke defected to the rebels, deploy captured Confederate psi-emitter technology. Protect the emitters and the base while Mengsk's master plan takes shape.");
-        m.put("campaign/terran/terran08", "Launch a full offensive against the entrenched Confederate military. Build a strong army and grind down the enemy strongholds blocking the road to Tarsonis.");
-        m.put("campaign/terran/terran09", "Assault the Confederate capital world of Tarsonis alongside the Zerg. Clear the defenders from the field as Mengsk's ruthless endgame unfolds.");
-        m.put("campaign/terran/terran10", "The newly crowned Dominion turns on its own. Survive the final confrontation and break free as Jim Raynor severs ties with the tyrant Mengsk.");
+        m.put("campaign/terran/terran08", "With Duke defected to the rebels, deploy captured Confederate psi-emitter technology. Protect the emitters and the base while Mengsk's master plan takes shape.");
+        m.put("campaign/terran/terran09", "Launch a full offensive against the entrenched Confederate military. Build a strong army and grind down the enemy strongholds blocking the road to Tarsonis.");
+        m.put("campaign/terran/terran11", "Assault the Confederate capital world of Tarsonis alongside the Zerg. Clear the defenders from the field as Mengsk's ruthless endgame unfolds.");
+        m.put("campaign/terran/terran12", "The newly crowned Dominion turns on its own. Survive the final confrontation and break free as Jim Raynor severs ties with the tyrant Mengsk.");
         // --- Episode II: Zerg, Overmind ---
-        m.put("campaign/zerg/tutorial", "Training mission. Learn to command the Zerg Swarm — spawning larvae, spreading creep, and morphing your first strains.");
         m.put("campaign/zerg/zerg01", "As a newborn Cerebrate you take your first steps on ravaged Tarsonis. Learn the ways of the Swarm and consume the remnants of terran resistance.");
         m.put("campaign/zerg/zerg02", "The captured Sarah Kerrigan is being infested. Protect the chrysalis and the hive cluster from human raiders until her transformation is complete.");
         m.put("campaign/zerg/zerg03", "Mengsk's fledgling Dominion moves against the Swarm. Crush the terran forces and prove the Zerg's dominance over the sector's new emperor.");
@@ -4435,7 +4432,6 @@ public class SetupActivity extends Activity {
         m.put("campaign/zerg/zerg09", "The full invasion begins. Punch through the protoss defenses on Aiur and carve out a foothold for the Swarm on the enemy homeworld.");
         m.put("campaign/zerg/zerg10", "Seize an ancient Xel'Naga temple and its khaydarin crystal at the site where zerg and protoss were first created. Deliver it so the Overmind can manifest on Aiur.");
         // --- Episode III: Protoss, The Fall ---
-        m.put("campaign/protoss/tutorial", "Training mission. Learn to command the Protoss — warping in structures via pylon power and channeling the Khala into battle.");
         m.put("campaign/protoss/protoss01", "The Zerg have reached Aiur. As Executor, meet the warrior Fenix at Antioch, destroy the nearby Zerg base, and keep Fenix alive.");
         m.put("campaign/protoss/protoss02", "The exiled Tassadar reveals the Zerg are ruled by Cerebrates. Build your base, hold the line, then join Fenix to slay a Cerebrate and cripple its brood.");
         m.put("campaign/protoss/protoss03", "Defend the templar strongholds as the Zerg press deeper into Aiur. Hold the high ground and blunt the Swarm's advance on the protoss heartland.");
