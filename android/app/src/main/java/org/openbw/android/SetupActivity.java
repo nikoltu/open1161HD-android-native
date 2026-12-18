@@ -56,6 +56,8 @@ public class SetupActivity extends Activity {
     private static final int REQ_PICK_SCR = 6; // open1161hd: SC:R install folder (CASC source)
     private static final int REQ_PICK_MPQ_DIR = 7; // v1.0.26: folder that holds the 1.16.1 MPQs
     private static final int REQ_PICK_OECAMPAIGN = 8; // G11: Ganymede .oecampaign bundles
+    private static final int REQ_EXPORT_PROGRESS = 9; // SAF save of the campaign progress keys
+    private static final int REQ_IMPORT_PROGRESS = 10; // SAF load of the campaign progress keys
     private TextView scrStatus;                 // Faze 6: green "SC:R OK" / red "no folder"
     private View scrIndicator;                  // green when an SC:R folder is set
 
@@ -2628,6 +2630,113 @@ public class SetupActivity extends Activity {
     }
     private void setCampaignDone(java.util.Set<String> s) { prefs().edit().putStringSet(cDoneKey(), s).apply(); }
 
+    // --- Profile backup (SAF, main storage) ----------------------------------
+    // The WHOLE profile: every p.<profile>.* pref (campaign progress, stats,
+    // portrait, ...), one entry per line, tagged by value type (string sets
+    // repeat the key, one line per element):
+    //   openbw-profile v1
+    //   profile=Player
+    //   s:p.Player.campaignDir=campaign/terran/terran09
+    //   ss:p.Player.campaignDone=campaign/terran/terran01
+    //   i:p.Player.stat.games=12
+    private static final String PROFILE_HEADER = "openbw-profile v1";
+
+    private String profileExportText() {
+        String prefix = "p." + activeProfile() + ".";
+        StringBuilder sb = new StringBuilder(PROFILE_HEADER).append('\n')
+                .append("profile=").append(activeProfile()).append('\n');
+        for (java.util.Map.Entry<String, ?> en : prefs().getAll().entrySet()) {
+            String k = en.getKey();
+            if (!k.startsWith(prefix)) continue;
+            Object v = en.getValue();
+            if (v instanceof String) sb.append("s:").append(k).append('=').append((String) v).append('\n');
+            else if (v instanceof Integer) sb.append("i:").append(k).append('=').append(v).append('\n');
+            else if (v instanceof Boolean) sb.append("b:").append(k).append('=').append(v).append('\n');
+            else if (v instanceof Long) sb.append("l:").append(k).append('=').append(v).append('\n');
+            else if (v instanceof Float) sb.append("f:").append(k).append('=').append(v).append('\n');
+            else if (v instanceof java.util.Set)
+                for (Object o : (java.util.Set<?>) v)
+                    sb.append("ss:").append(k).append('=').append(String.valueOf(o)).append('\n');
+        }
+        return sb.toString();
+    }
+
+    void exportProfile() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "openbw-profile-" + activeProfile() + ".txt");
+        startActivityForResult(intent, REQ_EXPORT_PROGRESS);
+    }
+
+    void importProfile() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_IMPORT_PROGRESS);
+    }
+
+    private void exportProfileTo(Uri uri) {
+        try (java.io.OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) throw new java.io.IOException("cannot open");
+            out.write(profileExportText().getBytes("UTF-8"));
+            Kit.toast(this, S.t("Profilis išsaugotas."), Toast.LENGTH_SHORT);
+        } catch (Exception e) {
+            Kit.toast(this, S.t("Išsaugoti nepavyko: ") + e.getMessage(), Toast.LENGTH_LONG);
+        }
+    }
+
+    private void importProfileFrom(Uri uri) {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new java.io.IOException("cannot open");
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+            String[] lines = new String(bo.toByteArray(), "UTF-8").split("\n");
+            if (lines.length == 0 || !lines[0].trim().equals(PROFILE_HEADER))
+                throw new java.io.IOException(S.t("neatpažintas formatas"));
+            SharedPreferences.Editor e = prefs().edit();
+            java.util.Map<String, java.util.Set<String>> sets = new java.util.HashMap<>();
+            int count = 0;
+            for (int i = 1; i < lines.length; i++) {
+                String line = lines[i].trim();
+                int colon = line.indexOf(':');
+                if (colon < 1) continue;   // header / profile= lines carry no tag
+                String tag = line.substring(0, colon + 1);
+                int eq = line.indexOf('=', colon + 1);
+                if (eq <= colon + 1) continue;
+                String k = line.substring(colon + 1, eq), v = line.substring(eq + 1);
+                if (!k.startsWith("p.")) continue;
+                try {
+                    switch (tag) {
+                        case "s:": e.putString(k, v); count++; break;
+                        case "i:": e.putInt(k, Integer.parseInt(v)); count++; break;
+                        case "b:": e.putBoolean(k, Boolean.parseBoolean(v)); count++; break;
+                        case "l:": e.putLong(k, Long.parseLong(v)); count++; break;
+                        case "f:": e.putFloat(k, Float.parseFloat(v)); count++; break;
+                        case "ss:":
+                            java.util.Set<String> s = sets.get(k);
+                            if (s == null) sets.put(k, s = new java.util.HashSet<String>());
+                            s.add(v);
+                            count++;
+                            break;
+                        default: break;
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+            if (count == 0) throw new java.io.IOException(S.t("nerasta įrašų"));
+            for (java.util.Map.Entry<String, java.util.Set<String>> en : sets.entrySet())
+                e.putStringSet(en.getKey(), en.getValue());
+            e.apply();
+            recreate();   // rebuild everything: campaign ticks, stats, portrait
+            Kit.toast(this, S.t("Profilis importuotas. Įrašų: ") + count, Toast.LENGTH_LONG);
+        } catch (Exception ex) {
+            String m = ex.getMessage();
+            Kit.toast(this, S.t("Importuoti nepavyko: ") + (m == null ? ex.toString() : m), Toast.LENGTH_LONG);
+        }
+    }
+
     // --- v0.31 profile statistics -----------------------------------------
     // Games played + wins per race, counted for melee-vsAI and LAN games only
     // (campaign wins are tracked via campaignDone, not here). A random race is
@@ -2696,6 +2805,8 @@ public class SetupActivity extends Activity {
                 return out;
             }
             public void reload() { recreate(); }
+            public void exportProfile() { SetupActivity.this.exportProfile(); }
+            public void importProfile() { SetupActivity.this.importProfile(); }
         });
         return profileUi;
     }
@@ -5875,6 +5986,14 @@ public class SetupActivity extends Activity {
         }
         if (requestCode == REQ_PICK_MPQ_DIR) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) onMpqFolderPicked(data.getData());
+            return;
+        }
+        if (requestCode == REQ_EXPORT_PROGRESS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) exportProfileTo(data.getData());
+            return;
+        }
+        if (requestCode == REQ_IMPORT_PROGRESS) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) importProfileFrom(data.getData());
             return;
         }
         if (resultCode != RESULT_OK || data == null) return;

@@ -43,6 +43,8 @@ final class ProfileUi extends Kit {
         int playerColor();                     // ARGB of the local player's colour
         List<String[]> campaignProgress();     // {episode title, missions done, missions total}
         void reload();                         // profile or portrait changed: rebuild the launcher
+        void exportProfile();                  // SAF save of every p.<profile>.* pref
+        void importProfile();                  // SAF load of such a file
     }
 
     private static final int[] RACE_BAR = {0xFF4F9BD0, 0xFFC0603A, 0xFFD8A840, 0xFF9AA6A0};   // T Z P R
@@ -134,16 +136,18 @@ final class ProfileUi extends Kit {
         }
 
         LinearLayout actions = new LinearLayout(a);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setOrientation(LinearLayout.VERTICAL);
         actions.setPadding(dp(20), dp(compact ? 8 : 14), 0, 0);
-        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        gap.rightMargin = dp(8);
-        actions.addView(button(S.t("Pervardyti"), 0, () -> showRename(self)), gap);
-        actions.addView(button(S.t("Kitas profilis"), 0, () -> showSwitch(self)), gap);
-        actions.addView(button(S.t("Naujas profilis"), 0, () -> showCreate(self)), gap);
-        actions.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
-        actions.addView(button(S.t("Uždaryti"), 2, () -> { if (self[0] != null) self[0].dismiss(); }));
+        // Flow wraps the buttons onto extra lines on narrow screens instead of
+        // letting the fixed-width row squash them.
+        Kit.Flow row = new Kit.Flow(a, dp(8));
+        row.addView(button(S.t("Pervardyti"), 0, () -> showRename(self)));
+        row.addView(button(S.t("Kitas"), 0, () -> showSwitch(self)));
+        row.addView(button(S.t("Naujas"), 0, () -> showCreate(self)));
+        row.addView(button(S.t("Eksportuoti"), 0, () -> host.exportProfile()));
+        row.addView(button(S.t("Importuoti"), 0, () -> host.importProfile()));
+        row.addView(button(S.t("Uždaryti"), 2, () -> { if (self[0] != null) self[0].dismiss(); }));
+        actions.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         ScrollView sv = new ScrollView(a);   // short screens: the stats scroll; portrait and actions stay
         sv.addView(right);
         LinearLayout rightCol = new LinearLayout(a);
