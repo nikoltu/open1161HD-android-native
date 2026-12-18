@@ -65,6 +65,14 @@ final class S {
         p("Keisti", "Change");
         p("Naujas", "New");
         p("Naujas profilis", "New profile");
+        p("Eksportuoti", "Export");
+        p("Importuoti", "Import");
+        p("Profilis išsaugotas.", "Profile saved.");
+        p("Profilis importuotas. Įrašų: ", "Profile imported. Entries: ");
+        p("Išsaugoti nepavyko: ", "Save failed: ");
+        p("Importuoti nepavyko: ", "Import failed: ");
+        p("neatpažintas formatas", "unrecognized format");
+        p("nerasta įrašų", "no entries found");
         // --- launcher redesign F7: saved games + replays ---
         p("Išsaugoti replay'ai", "Saved replays");
         p("Paieška: vardas, žemėlapis, žaidėjas…", "Search: name, map, player…");
@@ -278,6 +286,8 @@ final class S {
         p("Pervardyti", "Rename");
         p("Pervardyti profilį", "Rename profile");
         p("Kitas profilis", "Switch profile");
+        p("Kitas", "Switch");
+        p("Naujas", "New");
         p("Toks profilis jau yra.", "A profile with this name already exists.");
         p("Portretų galerija", "Portrait gallery");
         p("Režimas", "Mode");
@@ -671,7 +681,7 @@ final class S {
         p("(nėra modų — importuok .zip arba nustatyk talpyklos adresą)",
           "(no mods - import a .zip or set a repository address)");
         p("(nėra aprašymo)", "(no description)");
-        p("Importuoti", "Imported");
+        p("Importuoti", "Import");
         p("Aukštyn", "Up One Level");
         p("Žemėlapių nėra — importuokite .scm / .scx failus", "No maps — import .scm / .scx files");
         p("Klasikiniai (SC) — 2–4 žaidėjų", "Classic (SC) - 2-4 players");
