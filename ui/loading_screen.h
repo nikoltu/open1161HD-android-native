@@ -319,10 +319,10 @@ inline void build_campaign_info(const std::string& campaign_dir, const std::stri
 		{"terran/terran04", "The Jacobs Installation"},
 		{"terran/terran05", "Revolution"},
 		{"terran/terran06", "Norad II"},
-		{"terran/terran07", "The Trump Card"},
-		{"terran/terran08", "The Big Push"},
-		{"terran/terran09", "New Gettysburg"},
-		{"terran/terran10", "The Hammer Falls"},
+		{"terran/terran08", "The Trump Card"},
+		{"terran/terran09", "The Big Push"},
+		{"terran/terran11", "New Gettysburg"},
+		{"terran/terran12", "The Hammer Falls"},
 		{"zerg/zerg01", "Among the Ruins"},
 		{"zerg/zerg02", "Egression"},
 		{"zerg/zerg03", "The New Dominion"},
@@ -407,6 +407,13 @@ inline void build_campaign_info(const std::string& campaign_dir, const std::stri
 		if (c >= '0' && c <= '9') { number = number * 10 + (c - '0'); have_number = true; }
 		else if (have_number) break;
 	}
+	// ...unless the file number differs from the mission's position: terran07 and
+	// terran10 are unused, so The Trump Card is terran08 but still mission 7.
+	static const struct { const char* dir; int num; } num_override[] = {
+		{"terran/terran08", 7}, {"terran/terran09", 8},
+		{"terran/terran11", 9}, {"terran/terran12", 10},
+	};
+	for (auto& o : num_override) if (d == o.dir) { number = o.num; have_number = true; break; }
 	const ep_t* ep = nullptr;
 	for (auto& e : eps) if (ep_dir == e.dir) { ep = &e; break; }
 	if (ep) {
