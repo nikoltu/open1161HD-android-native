@@ -1,4 +1,6 @@
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/A2G829QSLU)
+<p align="center">
+  <a href="https://ko-fi.com/A2G829QSLU"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a>
+</p>
 
 <p align="center">
   <img src=".github/banner.png" width="100%" alt="open1161HD">
