@@ -405,8 +405,8 @@ struct main_t {
 							// Branch points (terran04, zerg03, zerg04x, zerg09, bonus) always set it.
 							static const char* const order[] = {
 								"terran/tutorial", "terran/terran01", "terran/terran02", "terran/terran03", "terran/terran04",
-								"terran/terran05", "terran/terran06", "terran/terran07", "terran/terran08", "terran/terran09",
-								"terran/terran10", nullptr,
+								"terran/terran05", "terran/terran06", "terran/terran08", "terran/terran09", "terran/terran11",
+								"terran/terran12", nullptr,
 								"zerg/tutorial", "zerg/zerg01", "zerg/zerg02", "zerg/zerg03", "zerg/zerg04", "zerg/zerg05",
 								"zerg/zerg06", "zerg/zerg07", "zerg/zerg08", "zerg/zerg09", "zerg/zerg10", nullptr,
 								"protoss/tutorial", "protoss/protoss01", "protoss/protoss02", "protoss/protoss03",
@@ -460,7 +460,7 @@ struct main_t {
 						static const struct { const char* m; const char* cine; } beats[] = {
 							{ "terran02",  "smk/terran1.smk" },   // Wasteland Patrol
 							{ "terran05",  "smk/terran2.smk" },   // The Downing of Norad II
-							{ "terran08",  "smk/terran3.smk" },   // Open Rebellion
+							{ "terran09",  "smk/terran3.smk" },   // Open Rebellion
 							{ "zerg03",    "smk/zerg1.smk" },
 							{ "zerg04",    "smk/zerg2.smk" },
 							{ "zerg08",    "smk/zerg3.smk" },
