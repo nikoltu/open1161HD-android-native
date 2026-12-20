@@ -145,7 +145,7 @@ final class ProfileUi extends Kit {
         row.addView(button(S.t("Kitas"), 0, () -> showSwitch(self)));
         row.addView(button(S.t("Naujas"), 0, () -> showCreate(self)));
         row.addView(button(S.t("Eksportuoti"), 0, () -> host.exportProfile()));
-        row.addView(button(S.t("Importuoti"), 0, () -> host.importProfile()));
+        row.addView(button(S.t("Importuoti profilį"), 0, () -> host.importProfile()));
         row.addView(button(S.t("Uždaryti"), 2, () -> { if (self[0] != null) self[0].dismiss(); }));
         actions.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         ScrollView sv = new ScrollView(a);   // short screens: the stats scroll; portrait and actions stay

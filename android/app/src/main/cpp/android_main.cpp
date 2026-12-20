@@ -419,6 +419,8 @@ struct main_t {
 								"expterran/terran08", nullptr,
 								"expzerg/zerg01", "expzerg/zerg02", "expzerg/zerg03", "expzerg/zerg05", "expzerg/zerg06",
 								"expzerg/zerg07", "expzerg/zerg08", "expzerg/zerg09", "expzerg/zerg10", nullptr,
+								// Cut missions, reachable only from old saves: rejoin the episode after them.
+								"terran/terran07", "terran/terran08", nullptr, "terran/terran10", "terran/terran11", nullptr,
 							};
 							const size_t n_order = sizeof(order) / sizeof(order[0]);
 							for (size_t i = 0; i + 1 < n_order; ++i) {
@@ -474,6 +476,7 @@ struct main_t {
 							{ "protoss06", "smk/protoss3.smk" },  // The Warp / Return to Aiur (after Into the Darkness)
 						};
 						for (auto& b : beats) {
+							if (cur_race.substr(0, 3) == "exp") break;   // Brood War reuses the mission names
 							if (mission == b.m) { pending_cinematic = b.cine; break; }
 						}
 						// (2) Race finale on race change / campaign end.

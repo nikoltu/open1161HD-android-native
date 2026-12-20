@@ -1,3 +1,5 @@
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/A2G829QSLU)
+
 <p align="center">
   <img src=".github/banner.png" width="100%" alt="open1161HD">
 </p>
@@ -9,7 +11,7 @@
 
 <p align="center">
   <img alt="Platform: Android 7.0+" src="https://img.shields.io/badge/platform-Android%207.0%2B%20(arm64%20%7C%20x86__64)-3DDC84?logo=android&logoColor=white">
-  <img alt="Version 1.1.5" src="https://img.shields.io/badge/version-1.1.5-blue">
+  <img alt="Version 1.1.6" src="https://img.shields.io/badge/version-1.1.6-blue">
   <img alt="Licence: MIT (own code)" src="https://img.shields.io/badge/licence-MIT%20(own%20code)-orange">
   <img alt="Core: OpenBW 1.16.1" src="https://img.shields.io/badge/core-OpenBW%201.16.1-8a2be2">
   <img alt="Code: C++14/17, Java, GLSL" src="https://img.shields.io/badge/code-C%2B%2B14%2F17%20%7C%20Java%20%7C%20GLSL-lightgrey">
@@ -210,7 +212,7 @@ reference data are not part of this repository.
 <a id="status-and-roadmap"></a>
 <img src=".github/strips/09-status-and-roadmap.png" width="100%" alt="Status and roadmap">
 
-Current version: **v1.1.5**
+Current version: **v1.1.6**
 
 - **Campaigns:** all six episodes can be played through, with briefings, cinematics, a mission end window and a score
   screen that continues to the next mission; campaign AI scripts follow 1.16.1 more closely (allies and enemies set by
@@ -229,6 +231,7 @@ lighting).
 <img src=".github/strips/10-credits.png" width="100%" alt="Credits">
 
 - **[OpenBW](https://github.com/OpenBW/openbw)** and its contributors, for the 1.16.1 engine this port is built on.
+- **[wansti](https://github.com/wansti)**, for the corrected campaign mission order and the profile export and import.
 - **[SDL2](https://www.libsdl.org/)** and **SDL_mixer**, **[Asio](https://think-async.com/Asio/)**,
   **[stb_image](https://github.com/nothings/stb)** and **[libsmacker](https://libsmacker.sourceforge.net/)**, each under
   its own licence.

@@ -2686,55 +2686,90 @@ public class SetupActivity extends Activity {
         }
     }
 
+    // The type each profile key is read with ("" = unknown key, skipped): a wrong
+    // type in the file would otherwise throw in every later getInt / getStringSet.
+    private static String profileKeyTag(String suffix) {
+        if (suffix.equals("portrait") || suffix.startsWith("stat.") || suffix.startsWith("oecCarryMask.")) return "i";
+        if (suffix.equals("campaignDone") || suffix.equals("oecReached")) return "ss";
+        if (suffix.equals("campaignDir") || suffix.equals("portraitMode") || suffix.startsWith("oecDiff.")
+                || suffix.startsWith("oecCarryVars.") || suffix.startsWith("oecEdgeCine.")) return "s";
+        return "";
+    }
+
     private void importProfileFrom(Uri uri) {
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in == null) throw new java.io.IOException("cannot open");
             java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
             byte[] b = new byte[65536];
             int n;
-            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
-            String[] lines = new String(bo.toByteArray(), "UTF-8").split("\n");
-            if (lines.length == 0 || !lines[0].trim().equals(PROFILE_HEADER))
-                throw new java.io.IOException(S.t("neatpažintas formatas"));
-            SharedPreferences.Editor e = prefs().edit();
-            java.util.Map<String, java.util.Set<String>> sets = new java.util.HashMap<>();
-            int count = 0;
-            for (int i = 1; i < lines.length; i++) {
-                String line = lines[i].trim();
-                int colon = line.indexOf(':');
-                if (colon < 1) continue;   // header / profile= lines carry no tag
-                String tag = line.substring(0, colon + 1);
-                int eq = line.indexOf('=', colon + 1);
-                if (eq <= colon + 1) continue;
-                String k = line.substring(colon + 1, eq), v = line.substring(eq + 1);
-                if (!k.startsWith("p.")) continue;
-                try {
-                    switch (tag) {
-                        case "s:": e.putString(k, v); count++; break;
-                        case "i:": e.putInt(k, Integer.parseInt(v)); count++; break;
-                        case "b:": e.putBoolean(k, Boolean.parseBoolean(v)); count++; break;
-                        case "l:": e.putLong(k, Long.parseLong(v)); count++; break;
-                        case "f:": e.putFloat(k, Float.parseFloat(v)); count++; break;
-                        case "ss:":
-                            java.util.Set<String> s = sets.get(k);
-                            if (s == null) sets.put(k, s = new java.util.HashSet<String>());
-                            s.add(v);
-                            count++;
-                            break;
-                        default: break;
-                    }
-                } catch (NumberFormatException ignored) {}
+            while ((n = in.read(b)) > 0) {
+                bo.write(b, 0, n);
+                if (bo.size() > 1 << 20) throw new java.io.IOException(S.t("neatpažintas formatas"));
             }
-            if (count == 0) throw new java.io.IOException(S.t("nerasta įrašų"));
-            for (java.util.Map.Entry<String, java.util.Set<String>> en : sets.entrySet())
-                e.putStringSet(en.getKey(), en.getValue());
-            e.apply();
-            recreate();   // rebuild everything: campaign ticks, stats, portrait
-            Kit.toast(this, S.t("Profilis importuotas. Įrašų: ") + count, Toast.LENGTH_LONG);
+            String[] lines = new String(bo.toByteArray(), "UTF-8").split("\r?\n");
+            if (lines.length < 2 || !lines[0].trim().equals(PROFILE_HEADER) || !lines[1].startsWith("profile="))
+                throw new java.io.IOException(S.t("neatpažintas formatas"));
+            String from = lines[1].substring("profile=".length());
+            final String name = ProfileUi.cleanName(from);
+            if (name.isEmpty()) throw new java.io.IOException(S.t("neatpažintas formatas"));
+            final java.util.Map<String, Object> values = new java.util.HashMap<>();
+            String prefix = "p." + from + ".";
+            int entries = 0;
+            for (int i = 2; i < lines.length; i++) {
+                int colon = lines[i].indexOf(':'), eq = lines[i].indexOf('=', colon + 1);
+                if (colon < 1 || eq < 0) continue;
+                String tag = lines[i].substring(0, colon), k = lines[i].substring(colon + 1, eq), v = lines[i].substring(eq + 1);
+                if (!k.startsWith(prefix)) continue;
+                String suffix = k.substring(prefix.length());
+                if (!tag.equals(profileKeyTag(suffix))) continue;
+                if (tag.equals("i")) {
+                    try { values.put(suffix, Integer.parseInt(v)); } catch (NumberFormatException e) { continue; }
+                } else if (tag.equals("ss")) {
+                    @SuppressWarnings("unchecked") java.util.Set<String> s = (java.util.Set<String>) values.get(suffix);
+                    if (s == null) values.put(suffix, s = new java.util.HashSet<>());
+                    s.add(v);
+                } else values.put(suffix, v);
+                entries++;
+            }
+            if (entries == 0) throw new java.io.IOException(S.t("nerasta įrašų"));
+            final int count = entries;
+            if (!prefs().getStringSet("profiles", new java.util.HashSet<String>()).contains(name)) {
+                applyImportedProfile(name, values, count);
+                return;
+            }
+            new KitDialog(this)
+                    .setTitle(S.f("Importuoti profilį „%s“?", name))
+                    .setMessage(S.t("Toks profilis jau yra: jo progresas ir statistika bus pakeisti."))
+                    .setPositiveButton(S.t("Pakeisti"), (d, w) -> applyImportedProfile(name, values, count))
+                    .setNegativeButton(S.t("Atšaukti"), null)
+                    .show();
         } catch (Exception ex) {
             String m = ex.getMessage();
             Kit.toast(this, S.t("Importuoti nepavyko: ") + (m == null ? ex.toString() : m), Toast.LENGTH_LONG);
         }
+    }
+
+    // The imported file replaces the profile of that name and becomes the active one.
+    private void applyImportedProfile(String name, java.util.Map<String, Object> values, int count) {
+        SharedPreferences pr = prefs();
+        SharedPreferences.Editor e = pr.edit();
+        String prefix = "p." + name + ".";
+        for (String k : pr.getAll().keySet()) if (k.startsWith(prefix)) e.remove(k);
+        for (java.util.Map.Entry<String, Object> en : values.entrySet()) {
+            Object v = en.getValue();
+            if (v instanceof Integer) e.putInt(prefix + en.getKey(), (Integer) v);
+            else if (v instanceof String) e.putString(prefix + en.getKey(), (String) v);
+            else {
+                java.util.Set<String> s = new java.util.HashSet<>();
+                for (Object o : (java.util.Set<?>) v) s.add(String.valueOf(o));
+                e.putStringSet(prefix + en.getKey(), s);
+            }
+        }
+        java.util.Set<String> set = new java.util.HashSet<>(pr.getStringSet("profiles", new java.util.HashSet<String>()));
+        set.add(name);
+        e.putStringSet("profiles", set).putString("activeProfile", name).apply();
+        Kit.toast(this, S.t("Profilis importuotas. Įrašų: ") + count, Toast.LENGTH_LONG);
+        recreate();
     }
 
     // --- v0.31 profile statistics -----------------------------------------

@@ -2843,18 +2843,16 @@ struct state_functions {
 
 	void drop_carried_items(unit_t* u) {
 		if ((u->carrying_flags & ~3) == 0) return;
-		// A (#144): a worker carrying a powerup drops it back at the point where
-		// it was placed (building.powerup.origin, recorded on creation) and clears
-		// the carry state -- the reverse of order_PowerupIdle's pickup. move THEN
-		// show so it reappears at the origin, not at the carrier. The Drone-morph
-		// path (order_BuildingMorph, ~6677) also moves it to origin afterwards --
-		// redundant with this, harmless (same spot).
+		// 1.16.1 0x4F3B70: the powerup drops where the carrier stands, and goes back to
+		// its origin only when that tile is occupied or the powerup does not fit there.
 		if (ut_worker(u) && u->worker.powerup) {
 			unit_t* p = u->worker.powerup;
 			u->worker.powerup = nullptr;
 			if (ut_powerup(p)) {
 				p->connected_unit = nullptr;
-				move_unit(p, p->building.powerup.origin);
+				xy pos = u->sprite->position;
+				bool fits = is_in_map_bounds(pos) && ~st.tiles[tile_index(pos)].flags & tile_t::flag_occupied && unit_type_can_fit_at(p->unit_type, pos);
+				move_unit(p, fits ? pos : p->building.powerup.origin);
 				show_unit(p);
 				set_unit_order(p, get_order_type(Orders::PowerupIdle));
 			}
@@ -22646,7 +22644,8 @@ struct state_functions {
 		// IS the Brood War protoss campaign, and that condition walks exactly
 		// this predicate. Carried powerups are already covered above via their
 		// carrier; a loose one now matches on owner and type like any unit.
-		if (!trigger_players_pred(owner, player, u->owner)) return false;
+		// Only Move Location gets here: its All Players also finds neutral units (Egression's Chrysalis is player 12's).
+		if (player != 17 && !trigger_players_pred(owner, player, u->owner)) return false;
 		if (uid == 229) return true;
 		else if (uid == 230) {
 			if (u->unit_type->group_flags & GroupFlags::Men) return true;
