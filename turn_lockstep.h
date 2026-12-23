@@ -92,20 +92,26 @@ inline bool decode_turn(const uint8_t* p, size_t n, turn_t& t) {
 	}
 	return r.done();
 }
-inline std::vector<uint8_t> encode_ack(uint32_t turn, uint8_t hash_index, uint32_t hash) {
+inline std::vector<uint8_t> encode_ack(uint32_t turn, uint8_t hash_index, uint32_t hash, const uint32_t* parts = nullptr, size_t parts_n = 0) {
 	std::vector<uint8_t> o;
 	o.push_back(msg_ack);
 	wire::u32(o, turn);
 	o.push_back(hash_index);
 	wire::u32(o, hash);
+	for (size_t i = 0; i != parts_n; ++i) wire::u32(o, parts[i]);
 	return o;
 }
-inline bool decode_ack(const uint8_t* p, size_t n, uint32_t& turn, uint8_t& hash_index, uint32_t& hash) {
+// The per-part checksums (state_digest.h) follow only when the host said it reads them.
+inline bool decode_ack(const uint8_t* p, size_t n, uint32_t& turn, uint8_t& hash_index, uint32_t& hash, std::vector<uint32_t>* parts = nullptr) {
 	wire::reader r{p, p + n};
 	if (r.get(1) != msg_ack) return false;
 	turn = r.get(4);
 	hash_index = (uint8_t)r.get(1);
 	hash = r.get(4);
+	if (parts) {
+		parts->clear();
+		while (r.e - r.p >= 4 && parts->size() != 32) parts->push_back(r.get(4));
+	}
 	return r.done();
 }
 inline std::vector<uint8_t> encode_lag(const std::vector<lag_t>& lags) {

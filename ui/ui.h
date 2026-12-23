@@ -16,6 +16,7 @@
 #include "foliage.h"
 #include "scr_font.h"
 #include "kr_font.h"
+#include "campaign_l10n.h"
 #include "provenance.h"
 #include "webm.h"
 #include "vp9_inter_pixels.h"
@@ -884,7 +885,7 @@ struct ui_functions: ui_util_functions {
 			// mission. (A mod shipping a broken sound file is enough.)
 			try {
 				a_vector<uint8_t> data;
-				load_data_file(data, "sound/" + sound_filenames[id]);
+				if (!load_speech("sound/" + sound_filenames[id], data)) load_data_file(data, "sound/" + sound_filenames[id]);
 				loaded_sounds[id] = native_sound::load_wav(data.data(), data.size());
 			} catch (const std::exception& e) {
 				ui::log("sound %d ('%s') failed to load (%s)\n", id, sound_filenames[id].c_str(), e.what());
@@ -1847,6 +1848,23 @@ struct ui_functions: ui_util_functions {
 	// map_data_prefix, resolved through the normal (mod-aware) MPQ chain.
 	a_string map_mpq_path;
 	a_string map_data_prefix;
+	// A campaign played in another language of the SC:R install: "dede", ... (empty = the original), and its speech.
+	a_string campaign_locale;
+	bool campaign_speech = false;
+	// The language's own file for a data name; false leaves the original.
+	bool load_speech(a_string name, a_vector<uint8_t>& data) {
+		if (!campaign_speech || campaign_locale.empty() || !data_file_exists || name.size() < 4) return false;
+		name = "locales/" + campaign_locale + "/assets/" + name;
+		if (!data_file_exists(name)) name = name.substr(0, name.size() - 4) + ".ogg";
+		if (!data_file_exists(name)) return false;
+		try {
+			load_data_file(data, name);
+		} catch (const std::exception& e) {
+			ui::log("speech: '%s' failed to load (%s)\n", name.c_str(), e.what());
+			return false;
+		}
+		return !data.empty();
+	}
 	std::unique_ptr<data_loading::mpq_file<>> map_mpq;
 	bool map_mpq_failed = false;
 
@@ -2093,6 +2111,7 @@ struct ui_functions: ui_util_functions {
 		// refused to start ("nepavyko paleisti: data_reader: attempt to read
 		// past end", Backwater Station). A sound that will not load is worth
 		// silence, never a dead mission.
+		if (!map_data_prefix.empty() && load_speech(map_data_prefix + fn, data)) return true;
 		if (!map_data_prefix.empty() && data_file_exists && data_file_exists(map_data_prefix + fn)) {
 			try {
 				load_data_file(data, map_data_prefix + fn);
@@ -2200,7 +2219,7 @@ struct ui_functions: ui_util_functions {
 			if (hd_cine_play_java && read_bundle_ref(ref, 64u << 20, bytes)) {
 				int saved = music_volume;
 				set_music_volume(0);
-				ok = hd_cine_play_java(std::vector<uint8_t>(bytes.begin(), bytes.end()), skippable);
+				ok = hd_cine_play_java(std::vector<uint8_t>(bytes.begin(), bytes.end()), skippable, {});
 				set_music_volume(saved);
 			}
 		} else {
@@ -2233,7 +2252,9 @@ struct ui_functions: ui_util_functions {
 			if (load_mod_overlay_bytes(base + ".webm", bytes) && !bytes.empty()) {
 				int saved = music_volume;
 				set_music_volume(0);
-				bool ok = hd_cine_play_java(bytes, cine_skippable);
+				std::vector<uint8_t> srt;
+				if (!load_mod_overlay_bytes(base + ".srt", srt)) srt.clear();
+				bool ok = hd_cine_play_java(bytes, cine_skippable, srt);
 				set_music_volume(saved);
 				ui::log("cine: mod overlay %s.webm -> %s\n", base.c_str(), ok ? "ok" : "fallback");
 				if (ok) return true;
@@ -2268,7 +2289,14 @@ struct ui_functions: ui_util_functions {
 		if (hd_cine_play_java) {
 			int saved_music_volume = music_volume;
 			set_music_volume(0);
-			bool ok = hd_cine_play_java(bytes, cine_skippable);
+			// English first: the clip's speech; else whichever language the install holds.
+			std::vector<uint8_t> srt;
+			for (const char* loc : {campaign_locale.empty() ? "enus" : campaign_locale.c_str(), "enus", "dede", "frfr", "plpl", "ruru", "eses", "esmx", "itit", "ptbr", "kokr", "jajp", "zhcn", "zhtw"}) {
+				if (load_hd_bytes(a_string("locales/") + loc + "/assets/" + base + ".srt", srt) && !srt.empty()) break;
+				srt.clear();
+			}
+			ui::log("cine: subtitles %d bytes\n", (int)srt.size());
+			bool ok = hd_cine_play_java(bytes, cine_skippable, srt);
 			set_music_volume(saved_music_volume);
 			ui::log("cine: java player %s -> %s\n", name.c_str(), ok ? "ok" : "fallback");
 			if (ok) return true;
@@ -2550,6 +2578,7 @@ struct ui_functions: ui_util_functions {
 	std::chrono::steady_clock::time_point briefing_talk_until{};
 	// Duration of a RIFF/WAVE clip in ms (data bytes / byte-rate); 0 if unparsable.
 	static int64_t wav_duration_ms(const uint8_t* d, size_t n) {
+		if (n > 4 && std::memcmp(d, "OggS", 4) == 0) return campaign_l10n::ogg_duration_ms(d, n);
 		if (n < 44 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "WAVE", 4) != 0) return 0;
 		uint32_t byte_rate = 0, data_size = 0;
 		size_t p = 12;
@@ -4304,7 +4333,7 @@ struct ui_functions: ui_util_functions {
 	// Faze 4.7 Variant A: play a WebM full-screen through the OS video player,
 	// blocking until it finishes or is skipped. Returns true if it played. Set by
 	// the Android glue (null on host); play_hd_cinematic prefers it over hd_cine_*.
-	std::function<bool(const std::vector<uint8_t>&, bool)> hd_cine_play_java;
+	std::function<bool(const std::vector<uint8_t>&, bool, const std::vector<uint8_t>&)> hd_cine_play_java; // clip, skippable, subtitles (.srt)
 	bool hd_casc = false;
 	// CASC HD asset tier prefix: "HD2/" = half-res HD (scale 2, default), "" = full
 	// HD (scale 4). SD tier just leaves hd_casc false. All HD CASC lookups prepend
@@ -9783,10 +9812,32 @@ struct ui_functions: ui_util_functions {
 		while (*s) { const unsigned cp = utf8_next(s); if (cp >= 0x20) n += kr_font::is_wide(cp) ? 2 : 1; }
 		return n;
 	}
-	static bool has_wide(const char* s) {
+	// Greek and Cyrillic have no ASCII to fall back on; accents are kept only in a campaign played in its own language.
+	bool own_glyph(unsigned cp) const { return kr_font::is_wide(cp) || (kr_font::is_letter(cp) && (cp >= 0x370 || !campaign_locale.empty())); }
+	bool has_wide(const char* s) const {
 		if (!utf8_text(s)) return false;
-		while (*s) if (kr_font::is_wide(utf8_next(s))) return true;
+		while (*s) if (own_glyph(utf8_next(s))) return true;
 		return false;
+	}
+	std::array<kr_font::font_t, 2> letter_font_data;
+	bool letter_font_tried = false;
+	// No font holds every letter: the first that has it draws it.
+	const kr_font::glyph_t* letter_glyph(unsigned cp, int px, int max_w) {
+		if (!letter_font_tried) {
+			letter_font_tried = true;
+			const char* const names[2] = {"font/eurostile-reg.ttf", "font/blizzard-regular.ttf"};
+			for (size_t i = 0; i != 2; ++i) {
+				if (!data_file_exists || !data_file_exists(names[i])) continue;
+				a_vector<uint8_t> b;
+				try { load_data_file(b, names[i]); } catch (const std::exception&) { continue; }
+				letter_font_data[i].load(std::vector<uint8_t>(b.begin(), b.end()));
+			}
+			ui::log("letter fonts: %d %d, sizes %d %d\n", (int)letter_font_data[0].ok, (int)letter_font_data[1].ok,
+				(int)letter_font_data[0].bytes.size(), (int)letter_font_data[1].bytes.size());
+		}
+		for (auto& f : letter_font_data) if (auto* g = f.get(cp, px, max_w)) return g;
+		auto* kf = kr_font_get();
+		return kf ? kf->get(cp, px, max_w) : nullptr;
 	}
 	kr_font::font_t kr_font_data;
 	bool kr_font_tried = false;
@@ -9821,10 +9872,34 @@ struct ui_functions: ui_util_functions {
 			run.clear();
 		};
 		kr_font::font_t* kf = kr_font_get();
+		// Baseline and size of the capitals the other letters are drawn with (0.56: capital height of Eurostile).
+		int base = ch * 14 / 17, lpx = ch * 22 / 17;
+		if (scr_font_ready()) {
+			const size_t i = (size_t)('H' - scr_font_data.first);
+			if (i < scr_font_data.glyphs.size() && scr_font_data.glyphs[i].h) {
+				const auto& cap = scr_font_data.glyphs[i];
+				base = (int)((float)(cap.yo + cap.h) * ch / scr_font_data.line_h + 0.5f);
+				lpx = (int)((float)cap.h * ch / scr_font_data.line_h / 0.56f + 0.5f);
+			}
+		}
 		while (*s) {
 			const char* b = s;
 			const unsigned cp = utf8_next(s);
-			if (!kr_font::is_wide(cp)) { run.append(b, s); continue; }
+			if (!kr_font::is_wide(cp)) {
+				const bool own = own_glyph(cp);
+				const kr_font::glyph_t* g = own ? letter_glyph(cp, lpx, adv - 1) : nullptr;
+				// The run goes through the normal path, which comes back here for any own letter left in it.
+				if (!g) { if (own) run += fold_ascii(cp); else run.append(b, s); continue; }
+				flush();
+				// Size, baseline and weight of the Unispace letters around it.
+				const int gx = x + std::max(0, (adv - g->w) / 2);
+				for (int oy = 0; oy != g->h; ++oy) for (int ox = 0; ox != g->w; ++ox) {
+					const int cov = std::min(255, g->cov[(size_t)oy * g->w + ox] * 7 / 4);
+					if (cov >= 24) plot(gx + ox, y + base + g->yo + oy, cov);
+				}
+				x += adv;
+				continue;
+			}
 			flush();
 			const kr_font::glyph_t* g = kf ? kf->get(cp, ch) : nullptr;
 			if (g) {
@@ -15515,45 +15590,74 @@ struct ui_functions: ui_util_functions {
 		return game_input ? game_local_player : replay_vision_player;
 	}
 
+	// Tile levels 0 unexplored / 15 explored / 31 seen, blurred 1-2-1 both ways and
+	// interpolated across each tile from its top-left corner, as 1.16.1 does.
+	a_vector<uint8_t> fog_raw, fog_blur;
 	void draw_fog(uint32_t* data, size_t pitch) {
-		int owner = fog_vision_owner();
+		const int owner = fog_vision_owner();
 		if (owner < 0) return;
-		int pfb = playfield_bottom_y();
-		if (pfb > (int)screen_height) pfb = (int)screen_height;
-		int ws = world_scale < 1 ? 1 : world_scale;
-		int ts = 32 * ws; // buffer px per map tile (Faze 4.3: fog scales with world)
-		auto b = screen_tile_bounds();
-		for (size_t ty = b.from.y; ty < b.to.y; ++ty) {
-			for (size_t tx = b.from.x; tx < b.to.x; ++tx) {
-				xy pos((int)(tx * 32 + 16), (int)(ty * 32 + 16));
-				if (player_position_is_visible(owner, pos)) continue;
-				bool expl = player_position_is_explored(owner, pos);
-				int sx = ((int)(tx * 32) - screen_pos.x) * ws;
-				int sy = ((int)(ty * 32) - screen_pos.y) * ws;
-				// dim42[i] == i*42/100, precomputed once (bit-exact to the per-pixel
-				// divides this replaced -- 3 integer /100 per fogged pixel was a top
-				// per-frame cost). Also clip the horizontal span once per row instead
-				// of a per-pixel bounds branch. Same pixels, same values.
-				static uint8_t dim42[256];
-				static bool dim42_ready = false;
-				if (!dim42_ready) { for (int i = 0; i < 256; ++i) dim42[i] = (uint8_t)((i * 42) / 100); dim42_ready = true; }
-				int px0 = sx < 0 ? 0 : sx;
-				int px1 = sx + ts; if (px1 > (int)screen_width) px1 = (int)screen_width;
-				for (int y = 0; y < ts; ++y) {
-					int py = sy + y;
-					if (py < 0 || py >= pfb) continue;
-					uint32_t* row = data + (size_t)py * pitch;
-					if (!expl) {
-						for (int px = px0; px < px1; ++px) row[px] = 0xff000000u; // never seen: black
-					} else {
-						for (int px = px0; px < px1; ++px) {
-							uint32_t c = row[px]; // explored, no vision: dim
-							uint32_t r = dim42[(c >> 16) & 0xff];
-							uint32_t g = dim42[(c >> 8) & 0xff];
-							uint32_t bl = dim42[c & 0xff];
-							row[px] = 0xff000000u | (r << 16) | (g << 8) | bl;
-						}
-					}
+		const int pfb = std::min(playfield_bottom_y(), (int)screen_height);
+		const int ws = world_scale < 1 ? 1 : world_scale;
+		const int ts = 32 * ws;
+		const auto b = screen_tile_bounds();
+		const int bx = (int)b.from.x, by = (int)b.from.y;
+		const int cols = (int)b.to.x - bx, rows = (int)b.to.y - by;
+		if (cols <= 0 || rows <= 0) return;
+		const int map_w = (int)game_st.map_tile_width, map_h = (int)game_st.map_tile_height;
+
+		// raw covers tiles -1 .. cols+1, blur covers 0 .. cols (one past the view)
+		const int rw = cols + 3, rh = rows + 3, bw = cols + 1, bh = rows + 1;
+		fog_raw.resize((size_t)rw * rh);
+		fog_blur.resize((size_t)bw * bh);
+		for (int y = 0; y < rh; ++y) {
+			const int ty = std::min(std::max(by + y - 1, 0), map_h - 1);
+			for (int x = 0; x < rw; ++x) {
+				const int tx = std::min(std::max(bx + x - 1, 0), map_w - 1);
+				const xy pos(tx * 32 + 16, ty * 32 + 16);
+				fog_raw[(size_t)y * rw + x] = player_position_is_visible(owner, pos) ? 31 : player_position_is_explored(owner, pos) ? 15 : 0;
+			}
+		}
+		for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) {
+			const uint8_t* c = &fog_raw[(size_t)(y + 1) * rw + x + 1];
+			fog_blur[(size_t)y * bw + x] = (uint8_t)((c[-rw - 1] + c[-rw + 1] + c[rw - 1] + c[rw + 1] + 2 * (c[-rw] + c[-1] + c[1] + c[rw]) + 4 * c[0]) >> 4);
+		}
+
+		// Level (x 2048) -> brightness (0 black, 42% explored, 256 seen) and the share of the
+		// water mask kept (water does not move under the fog). No table: the loop vectorizes.
+		const auto light = [](int l) { return (uint32_t)std::max((l * 231) >> 16, 108 + (((l - 30720) * 296) >> 16)); };
+		const auto wet = [](int l) { return (uint32_t)std::max((l - 30720) >> 7, 0); };
+		const auto shade = [](uint32_t c, uint32_t f, uint32_t w) {
+			const uint32_t rb = (((c & 0xff00ffu) * f) >> 8) & 0xff00ffu;
+			const uint32_t g = (((c & 0xff00u) * f) >> 8) & 0xff00u;
+			const uint32_t a = 255u - (((255u - (c >> 24)) * w) >> 8);
+			return (a << 24) | rb | g;
+		};
+		for (int y = 0; y < rows; ++y) for (int x = 0; x < cols; ++x) {
+			const uint8_t* c = &fog_blur[(size_t)y * bw + x];
+			const int l00 = c[0], l10 = c[1], l01 = c[bw], l11 = c[bw + 1];
+			const bool flat = l00 == l10 && l00 == l01 && l00 == l11;
+			if (flat && l00 == 31) continue;
+			const int sx = ((bx + x) * 32 - screen_pos.x) * ws, sy = ((by + y) * 32 - screen_pos.y) * ws;
+			const int px0 = std::max(sx, 0), px1 = std::min(sx + ts, (int)screen_width);
+			const int py0 = std::max(sy, 0), py1 = std::min(sy + ts, pfb);
+			for (int py = py0; py < py1; ++py) {
+				uint32_t* row = data + (size_t)py * pitch;
+				if (flat) {
+					if (l00 == 0) { for (int px = px0; px < px1; ++px) row[px] = 0xff000000u; continue; }
+					const uint32_t f = light(l00 * 2048), w = wet(l00 * 2048);
+					for (int px = px0; px < px1; ++px) row[px] = shade(row[px], f, w);
+					continue;
+				}
+				// level * 2^19 along the row
+				const int v = py - sy;
+				const int left = ((l00 * (ts - v) + l01 * v) << 19) / ts;
+				const int right = ((l10 * (ts - v) + l11 * v) << 19) / ts;
+				const int step = (right - left) / ts;
+				const int first = left + step * (px0 - sx), n = px1 - px0;
+				uint32_t* out = row + px0;
+				for (int i = 0; i < n; ++i) {
+					const int l = (first + step * i) >> 8;
+					out[i] = shade(out[i], light(l), wet(l));
 				}
 			}
 		}

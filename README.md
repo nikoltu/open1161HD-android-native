@@ -99,6 +99,7 @@ Legend: **Working** — used in the regular test runs or played on real devices 
 | Game data | Remastered install (CASC) for the HD tiers | Working | Read in place; no conversion step |
 | Launcher | Profiles, Options, Help, mods, in-app updates | Working | Lithuanian and English; settings that need Remastered files are greyed out without them |
 | Launcher | Campaigns with briefings, progress and a score screen | Working | All six episodes; animated Remastered emblems in HD; custom `.oecampaign` packages that carry heroes, ranks and variables between missions |
+| Launcher | Campaign languages and cinematic subtitles | Working | Mission texts, briefings and speech in the languages your Remastered copy holds; so far tested with English data only |
 | Launcher | Custom Game against the computer | Working | One built-in AI with four difficulty levels; it plays with fog of war, detects cloaked units and uses bunkers |
 | Game | Full 1.16.1 simulation, triggers, campaign AI scripts | Working | Determinism gates on every change to the core |
 | Game | Save and load | Working | In game and from the launcher; free-text save names |
@@ -214,7 +215,7 @@ reference data are not part of this repository.
 <a id="status-and-roadmap"></a>
 <img src=".github/strips/09-status-and-roadmap.png" width="100%" alt="Status and roadmap">
 
-Current version: **v1.1.6**
+Current version: **v1.1.8**
 
 - **Campaigns:** all six episodes can be played through, with briefings, cinematics, a mission end window and a score
   screen that continues to the next mission; campaign AI scripts follow 1.16.1 more closely (allies and enemies set by

@@ -295,7 +295,7 @@ void close(decoder* d) {
 // unlike the native CPU-readback path above. Blocks the calling (game) thread until
 // the clip finishes or is skipped.
 namespace cine_java {
-bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable) {
+bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable, const std::vector<uint8_t>& srt) {
 	if (!webm || !size || !tmp_dir) return false;
 	std::string path = std::string(tmp_dir) + "/cine_play.webm";
 	{
@@ -304,6 +304,11 @@ bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable)
 		size_t wr = fwrite(webm, 1, size, f);
 		fclose(f);
 		if (wr != size) { remove(path.c_str()); return false; }
+	}
+	std::string srt_path = std::string(tmp_dir) + "/cine_play.srt"; // the player looks for it beside the clip
+	remove(srt_path.c_str());
+	if (!srt.empty()) {
+		if (FILE* f = fopen(srt_path.c_str(), "wb")) { fwrite(srt.data(), 1, srt.size(), f); fclose(f); }
 	}
 	JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
 	jobject act = (jobject)SDL_AndroidGetActivity();
@@ -322,6 +327,7 @@ bool play(const uint8_t* webm, size_t size, const char* tmp_dir, bool skippable)
 		env->DeleteLocalRef(act);
 	}
 	remove(path.c_str());
+	remove(srt_path.c_str());
 	return ok;
 }
 } // namespace cine_java

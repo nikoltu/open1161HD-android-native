@@ -156,7 +156,13 @@ public:
 		return read_ekey(eit->second, out);
 	}
 
-	bool has_name(const std::string& name) const { return root_.count(norm(name)) != 0; }
+	// The root also names files the install does not hold (languages never downloaded): those do not count.
+	bool has_name(const std::string& name) const {
+		auto rit = root_.find(norm(name));
+		if (rit == root_.end()) return false;
+		auto eit = enc_.find(rit->second);
+		return eit != enc_.end() && eit->second.size() >= 18 && index_.count(detail::hex9_raw(eit->second)) != 0;
+	}
 
 private:
 	std::string dir_;

@@ -6,6 +6,7 @@
 #include "replay.h"
 #include "replay_saver.h"
 #include "turn_lockstep.h"
+#include "state_digest.h"
 
 #include <chrono>
 #include <random>
@@ -95,6 +96,7 @@ struct sync_state {
 	struct client_t {
 		uid_t uid;
 		bool has_uid = false;
+		bool reads_parts = false;
 		int local_id = 0;
 		int player_slot = -1;
 		const void* h = nullptr;
@@ -138,6 +140,9 @@ struct sync_state {
 	int malformed_message_count = 0;
 	std::array<uint32_t, 4> insync_hash{};
 	uint8_t insync_hash_index = 0;
+	std::array<state_digest, 4> insync_parts{}; // beside insync_hash, names what a desync touched
+	uint32_t desync_parts = 0;                   // state_digest mask of the first difference seen, and its frame
+	int desync_parts_frame = -1;
 
 	// Host-released turns (turn_lockstep.h). Off = the original per-frame lockstep.
 	bool turns_on = false;
@@ -497,7 +502,7 @@ struct sync_functions: action_functions {
 		sync_state& sync_st;
 		syncer_t(sync_functions& funcs, server_T& server) : funcs(funcs), server(server), st(funcs.st), sync_st(funcs.sync_st) {}
 
-		const uint32_t greeting_value = 0x39e2506b; // LAN v3: the computer AI of 1.1.7; versions must match
+		const uint32_t greeting_value = 0x39e2506c; // LAN v4: the rules of 1.1.8; versions must match
 
 		void send(const uint8_t* data, size_t size, const void* h = nullptr) {
 			if (size == 0) error("attempt to send no data");
@@ -553,9 +558,13 @@ struct sync_functions: action_functions {
 						client->req_hash = r.left() >= 4 ? r.template get<uint32_t>() : 0;
 						// Tagged trailer (old builds stop after req_hash and ignore it).
 						client->portrait = -1;
-						if (r.left() >= 2 && r.template get<uint8_t>() == uid_portrait_tag) {
-							int v = (int)r.template get<uint8_t>() - 1;
-							client->portrait = v >= 0 && v < 250 ? v : -1;
+						client->reads_parts = false;
+						while (r.left() >= 2) {
+							const uint8_t tag = r.template get<uint8_t>();
+							const int v = (int)r.template get<uint8_t>();
+							if (tag == uid_portrait_tag) client->portrait = v >= 1 && v <= 250 ? v - 1 : -1;
+							else if (tag == uid_parts_tag) client->reads_parts = v == state_digest::domains_n;
+							else break;
 						}
 
 						for (int i = 0; i != 12; ++i) {
@@ -608,10 +617,19 @@ struct sync_functions: action_functions {
 			case sync_messages::id_turn_ack: {
 				r.seek(t);
 				uint32_t turn, hash; uint8_t idx;
-				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && turns::decode_ack(r.ptr, r.left(), turn, idx, hash)) {
+				std::vector<uint32_t> parts;
+				if (sync_st.turns_on && sync_st.lobby_host && sync_st.game_started && client->player_slot != -1 && turns::decode_ack(r.ptr, r.left(), turn, idx, hash, &parts)) {
 					sync_st.thost.on_ack((uint8_t)client->player_slot, turn, now_ms());
 					// Compare only when this host has already passed the acked frame (and the ring still holds it).
 					int ahead = sync_st.sync_frame - (sync_st.turn_base_frame + (int)(turn + 1) * sync_st.turn_prof.turn_frames);
+					if (idx < sync_st.insync_hash.size() && ahead >= 0 && ahead < 32 * 3 && sync_st.desync_parts_frame < 0 && parts.size() == state_digest::domains_n) {
+						for (size_t i = 0; i != parts.size(); ++i) if (parts[i] != sync_st.insync_parts[idx].v[i]) sync_st.desync_parts |= 1u << i;
+						if (sync_st.desync_parts) {
+							sync_st.desync_parts_frame = (int)st.current_frame - ahead;
+							// a part the short checksum does not cover: report it once
+							if (hash == sync_st.insync_hash[idx] && funcs.on_desync) funcs.on_desync(client->player_slot);
+						}
+					}
 					if (idx < sync_st.insync_hash.size() && ahead >= 0 && ahead < 32 * 3 && hash != sync_st.insync_hash[idx]) {
 						++sync_st.desync_count;
 						if (funcs.on_desync) funcs.on_desync(client->player_slot);
@@ -763,7 +781,10 @@ struct sync_functions: action_functions {
 			if (!sync_st.turns_on || sync_st.lobby_host || !sync_st.game_started || !sync_st.host_h) return;
 			uint32_t played;
 			if (sync_st.tclient.ack_due(sync_st.sync_frame - sync_st.turn_base_frame, played)) {
-				auto bytes = turns::encode_ack(played, sync_st.insync_hash_index, sync_st.insync_hash[sync_st.insync_hash_index]);
+				bool parts = false;
+				for (auto& c : sync_st.clients) if (c.h && c.h == sync_st.host_h) parts = c.reads_parts;
+				auto bytes = turns::encode_ack(played, sync_st.insync_hash_index, sync_st.insync_hash[sync_st.insync_hash_index],
+					sync_st.insync_parts[sync_st.insync_hash_index].v.data(), parts ? (size_t)state_digest::domains_n : 0);
 				server.send_message(make_message(bytes), sync_st.host_h);
 			}
 		}
@@ -887,8 +908,9 @@ struct sync_functions: action_functions {
 			return &sync_st.clients.back();
 		}
 		static const uint8_t uid_portrait_tag = 0x50;
+		static const uint8_t uid_parts_tag = 0x51; // this build reads per-part checksums in an ack
 		void send_uid(const void* h) {
-			writer<1 + 32 + 32 + 4 + 2> w;
+			writer<1 + 32 + 32 + 4 + 2 + 2> w;
 			w.put<uint8_t>(sync_messages::id_client_uid);
 			for (auto& v : sync_st.local_client->uid.vals) w.put<uint32_t>(v);
 			size_t n = 0;
@@ -904,6 +926,8 @@ struct sync_functions: action_functions {
 				w.put<uint8_t>(uid_portrait_tag);
 				w.put<uint8_t>((uint8_t)(portrait + 1));
 			}
+			w.put<uint8_t>(uid_parts_tag);
+			w.put<uint8_t>((uint8_t)state_digest::domains_n);
 			send(w, h);
 		}
 
@@ -1088,6 +1112,7 @@ struct sync_functions: action_functions {
 			if (sync_st.insync_hash_index == sync_st.insync_hash.size() - 1) sync_st.insync_hash_index = 0;
 			else ++sync_st.insync_hash_index;
 			sync_st.insync_hash[sync_st.insync_hash_index] = hash;
+			if (sync_st.turns_on) sync_st.insync_parts[sync_st.insync_hash_index] = digest_state(st);
 		}
 
 		void send_insync_check() {

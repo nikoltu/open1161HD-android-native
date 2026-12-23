@@ -1072,6 +1072,17 @@ final class S {
         p("Kinematinis atspalvis", "Cinematic color grade");
         p("Švelnus spalvų koregavimas (kontrastas, sodrumas, šiluma) — kino atspalvis. 0 = išjungta.",
           "Gentle color grade (contrast, saturation, warmth) — cinematic tint. 0 = off.");
+        p("Vaizdo įrašų titrai", "Cinematic subtitles");
+        p("Angliški titrai kampanijų vaizdo įrašuose, iš StarCraft: Remastered failų.",
+          "English subtitles in the campaign cinematics, from the StarCraft: Remastered files.");
+        p("Originali", "Original");
+        p("Kampanijų kalba", "Campaign language");
+        p("Misijų tekstai iš jūsų SC:R failų.", "Mission texts from your SC:R files.");
+        p("Misijų tekstai iš jūsų SC:R failų. Kitas kalbas įdiekite Battle.net programoje, tada perkelkite SC:R failus iš naujo.",
+          "Mission texts from your SC:R files. Install other languages in the Battle.net app, then copy the SC:R files again.");
+        p("Kalbos atsiras paleidus žaidimą su SC:R failais.", "The languages appear after a game has run with the SC:R files.");
+        p("Kampanijų balsai ta pačia kalba", "Campaign speech in the same language");
+        p("Misijų ir vienetų balsai pasirinkta kampanijos kalba.", "Mission lines and unit voices in the chosen campaign language.");
         p("Animuotas vanduo", "Animated water");
         p("Vanduo raibuliuoja ir blizga kaip SC:R. Tik HD2 ir FULL HD.",
           "Water ripples and glints as in SC:R. HD2 and FULL HD only.");

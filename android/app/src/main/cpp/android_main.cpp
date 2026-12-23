@@ -1046,6 +1046,8 @@ extern "C" int main(int argc, char* argv[]) {
 	int sun_shadow = 0;           // SHADOWS Phase 1: directional sun shadow (0 = off)
 	int sun_shadow_len = 40;      // sun-shadow lean length 0..100
 	int sun_shadow_sign = 1;      // sun azimuth sign: +1 = cast right/SE, -1 = left
+	a_string campaign_lang;       // SC:R language of the campaign's texts ("deDE"; empty = the original)
+	int campaign_speech = 0;      // and of its speech
 	int scr_font = 0;             // SC:R in-game font (HD tiers)
 	int point_lights = 0;         // SHADOWS Phase 2: dynamic point lights (0 = off)
 	int light_strength = 100;     // point-light intensity/radius 0..200 %
@@ -1121,6 +1123,8 @@ extern "C" int main(int argc, char* argv[]) {
 		else if (arg == "--mod-fingerprint" && i + 1 < argc) mod_fp = strtoull(argv[++i], nullptr, 16);
 		else if (arg == "--mod-fingerprint-now" && i + 1 < argc) { mod_fp_now = strtoull(argv[++i], nullptr, 16); mod_fp_now_given = true; }
 		else if (arg == "--casc" && i + 1 < argc) casc_dir = argv[++i];
+		else if (arg == "--campaign-lang" && i + 1 < argc) campaign_lang = argv[++i];
+		else if (arg == "--campaign-speech" && i + 1 < argc) campaign_speech = atoi(argv[++i]);
 		else if (arg == "--gfx-tier" && i + 1 < argc) gfx_tier = argv[++i];
 		else if (arg == "--test-cinematic" && i + 1 < argc) test_cinematic = argv[++i];
 		else if (arg == "--game-mode" && i + 1 < argc) game_mode = argv[++i];
@@ -1423,6 +1427,17 @@ extern "C" int main(int argc, char* argv[]) {
 		}
 		mod_data_loader mod_loader{&load_data_file, {}};
 		if (casc_ok) mod_loader.casc = &casc_storage;
+		// The launcher offers the campaign languages this install really holds: "<id> <texts> <speech>" a line.
+		if (const char* internal = casc_ok ? SDL_AndroidGetInternalStoragePath() : nullptr) {
+			if (FILE* lf = fopen((a_string(internal) + "/casc-languages.txt").c_str(), "wb")) {
+				for (const char* id : bwgame::campaign_l10n::languages) {
+					a_string p = a_string("locales/") + id + "/assets/campaign/terran/terran01/staredit/";
+					const bool text = casc_storage.has_name((p + "scenario.chk").c_str()), voice = casc_storage.has_name((p + "wav/t1b00tad.ogg").c_str());
+					if (text) fprintf(lf, "%s %d %d\n", id, text, voice);
+				}
+				fclose(lf);
+			}
+		}
 		a_string hd_anim_dir; // v0.23: set when an active mod ships anim/
 		a_string hd_ui_dir;   // v0.23: mod ui/ dir (HD cmdicons.dds.grp)
 		a_string icons_png_dir; // v0.23: mod icons/ dir (NNN.png overrides)
@@ -1632,8 +1647,8 @@ extern "C" int main(int argc, char* argv[]) {
 			// OS video player: bundled campaign videos and the HD cinematics share it (works without CASC)
 			const char* intdir = SDL_AndroidGetInternalStoragePath();
 			std::string tmp = intdir ? intdir : data_dir.c_str();
-			ui.hd_cine_play_java = [tmp](const std::vector<uint8_t>& b, bool skippable) -> bool {
-				return cine_java::play(b.data(), b.size(), tmp.c_str(), skippable);
+			ui.hd_cine_play_java = [tmp](const std::vector<uint8_t>& b, bool skippable, const std::vector<uint8_t>& srt) -> bool {
+				return cine_java::play(b.data(), b.size(), tmp.c_str(), skippable, srt);
 			};
 		}
 		ui.load_mod_overlay_bytes = [&mod_loader](const bwgame::a_string& name, std::vector<uint8_t>& out) -> bool {
@@ -2029,6 +2044,26 @@ extern "C" int main(int argc, char* argv[]) {
 						      "BrooDat/BroodWar.mpq (Brood War) NUSTATYMU ekrane; ivestu "
 						      "StarDat.mpq + BrooDat.mpq kampaniju NETURI.", campaign_dir.c_str());
 					mod_loader(campaign_chk, chk_path);
+					if (!campaign_lang.empty()) {
+						a_string loc = campaign_lang;
+						for (auto& c : loc) c = (char)std::tolower((unsigned char)c);
+						const a_string root = "locales/" + loc + "/assets/" + campaign_dir + "/";
+						a_vector<uint8_t> other;
+						bwgame::campaign_l10n::result res;
+						// The lines' lengths change only with the lines themselves. An install without the speech still
+						// holds the few sounds all languages share.
+						int voiced = 0, silent = 0;
+						if (campaign_speech) for (auto& s : bwgame::campaign_l10n::sounds(campaign_chk))
+							++(mod_loader.file_exists(root + s.c_str() + ".ogg") ? voiced : silent);
+						const bool speech = voiced > silent;
+						if (mod_loader.file_exists(root + "staredit/scenario.chk")) mod_loader(other, root + "staredit/scenario.chk");
+						if (!other.empty() && bwgame::campaign_l10n::localize(campaign_chk, other.data(), other.size(), speech, res)) {
+							ui.campaign_locale = loc;
+							ui.campaign_speech = speech;
+						}
+						log("campaign: language %s speech=%d -> %s, %d texts, %d line lengths, %d triggers not paired\n", loc.c_str(), (int)speech,
+							ui.campaign_locale.empty() ? "not in the install" : "ok", res.texts, res.times, res.unpaired);
+					}
 					log("campaign: %s (%d bytes)\n", campaign_dir.c_str(), (int)campaign_chk.size());
 				}
 				ums_slot_result ums_slots;
@@ -2057,6 +2092,7 @@ extern "C" int main(int argc, char* argv[]) {
 					plan.local_race = local_race;
 					if (!campaign) plan.local_slot = ums_local_slot;
 					ui.st.game->qol.ums_unit_properties = true;   // recorded (qol bit8); campaigns too (zerg01 base invincibility)
+					ui.st.game->qol.original_rules = campaign && campaign_dir.find("campaign/exp") != 0;   // recorded (qol bit20)
 					ums_slots = ums_apply_slots(ui.st, load_funcs.setup_info, plan);
 					chosen_local = ums_slots.local;
 					chosen_enemy = ums_slots.first_enemy;
@@ -2616,10 +2652,11 @@ extern "C" int main(int argc, char* argv[]) {
 			sync_st.turns_on = true;
 			sync_st.turn_prof = bwgame::turns::lan_profile();
 			net.on_desync = [&](int slot) {
-				log("net: DESYNC slot=%d frame=%d\n", slot, (int)ui.st.current_frame);
+				const auto parts = bwgame::state_digest::names(sync_st.desync_parts);
+				log("net: DESYNC slot=%d frame=%d first=%s@%d\n", slot, (int)ui.st.current_frame, parts.c_str(), sync_st.desync_parts_frame);
 				if (bwgame::diag::enabled())
 					bwgame::diag::emit((long)ui.st.current_frame, "net", bwgame::diag::Sev::error, "NET_DESYNC",
-						"peer state hash differs from the host", "\"slot\":" + std::to_string(slot));
+						"peer state hash differs from the host", "\"slot\":" + std::to_string(slot) + ",\"parts\":\"" + parts.c_str() + "\"");
 			};
 			net.on_drop = [&](int slot, int reason) {
 				log("net: DROP slot=%d reason=%d frame=%d\n", slot, reason, (int)ui.st.current_frame);
@@ -3159,7 +3196,7 @@ extern "C" int main(int argc, char* argv[]) {
 						| (q.auto_worker ? 32u : 0u) | (q.worker_rally_split ? 64u : 0u) | (q.smart_rally ? 128u : 0u)
 						| (q.ums_unit_properties ? 256u : 0u) | (ui.st.game->oescript.loaded ? 512u : 0u)
 						| (q.trigger_pause ? 1024u : 0u) | 2048u   // bit11: game-second trigger timers
-						| (q.eud_requirements ? 4096u : 0u) | (q.eud_runtime ? 32768u : 0u)
+						| (q.eud_requirements ? 4096u : 0u) | (q.eud_runtime ? 32768u : 0u) | (q.original_rules ? 1u << 20 : 0u)
 						| (q.eud_local_player >= 0 && q.eud_local_player < 12 ? 8192u | ((uint32_t)q.eud_local_player << 16) : 0u);
 					replay_rs.eud_set_log = ui.eud_set_log;   // Current Button Set changes (trailer, qol bit14)
 				}

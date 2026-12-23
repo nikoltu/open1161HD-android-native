@@ -64,18 +64,22 @@ public class OpenBWActivity extends SDLActivity {
                     wrap.setBackgroundColor(Color.BLACK);
                     wrap.setClickable(true);
                     final VideoView vv = new VideoView(OpenBWActivity.this);
-                    // Both SDL's surface and VideoView are SurfaceViews; force the
-                    // video above the game surface (must be set before the surface is
-                    // created, i.e. before setVideoPath/prepared).
-                    vv.setZOrderOnTop(true);
+                    // Both SDL's surface and VideoView are SurfaceViews: media overlay puts
+                    // the video above the game but below the window, where the subtitles are
+                    // (set before the surface is created).
+                    vv.setZOrderMediaOverlay(true);
                     wrap.addView(vv, new FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
                     addContentView(wrap, new FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    final Subtitles subs = getSharedPreferences("openbw", MODE_PRIVATE).getBoolean("cineSubtitles", true)
+                        ? Subtitles.load(path.replaceAll("\\.webm$", ".srt")) : null;
+                    if (subs != null) subs.attach(wrap, vv);
                     final Runnable finish = new Runnable() {
                         boolean done = false;
                         @Override public void run() {
                             if (done) return; done = true;
+                            if (subs != null) subs.stop();
                             try { vv.stopPlayback(); } catch (Exception e) {}
                             try { ViewGroup p = (ViewGroup) wrap.getParent(); if (p != null) p.removeView(wrap); } catch (Exception e) {}
                             cineBack = null;
@@ -618,6 +622,10 @@ public class OpenBWActivity extends SDLActivity {
         { String tierX = getIntent().getStringExtra("gfxTier");
           args.add("--gfx-tier");    args.add(tierX != null ? tierX : dev.getString("gfxTier", "hd2")); }
         args.add("--scale-filter");  args.add("linear");
+        { String cl = dev.getString("campaignLang", "");
+          if (cl != null && !cl.isEmpty()) {
+              args.add("--campaign-lang");   args.add(cl);
+              args.add("--campaign-speech"); args.add(dev.getBoolean("campaignSpeech", true) ? "1" : "0"); } }
         // In-game screens we author (briefing, pause menu) follow the launcher language.
         S.setLanguage(dev.getString("lang", S.EN));
         args.add("--lang");          args.add(S.language());

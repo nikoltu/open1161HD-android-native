@@ -281,6 +281,8 @@ struct game_state {
 		// bit15: the eudplib runtime (EUD maps only): triggers run from the emulated 1.16.1 trigger lists,
 		// so a map can relink, rewrite and add trigger nodes; "current player" takes any EPD value.
 		bool eud_runtime = false;
+		// bit20: an original StarCraft mission, without Brood War's rules for heroes (Torrasque, Fenix, Schezar)
+		bool original_rules = false;
 	} qol;
 
 	size_t map_tile_width;
@@ -291,6 +293,7 @@ struct game_state {
 	size_t map_height;
 
 	a_vector<a_string> map_strings;
+	bool map_strings_utf8 = false;
 	// Raw STR (or STRx, str_ext) section: EUD maps address it through the 0x5993D4 pointer.
 	a_vector<uint8_t> str_section;
 	bool str_ext = false;
@@ -327,6 +330,7 @@ struct game_state {
 	int halo_rocket_bullet_cap = 80;
 	int order_queue_cap = 1800;
 	int thingy_cap = 500;
+	int trigger_frame_ms = 42; // a Wait counts real time: one frame at the fastest speed
 	// SC:R replays with a BFIX section: set_queued_order also refuses a new order at the
 	// order threshold or with 8 queued; GCFG build >= 9713 lets a constructing SCV reset collision.
 	bool scr_order_alloc_guard = false;
@@ -2040,6 +2044,10 @@ struct state_functions {
 		return ut->id >= UnitTypes::Special_Floor_Missile_Trap && ut->id <= UnitTypes::Special_Right_Wall_Flame_Trap;
 	}
 
+	// unit_is_trap without the floor hatch and the doors
+	bool unit_hides_as_trap(unit_type_autocast ut) const {
+		return ut->id == UnitTypes::Special_Floor_Missile_Trap || (ut->id >= UnitTypes::Special_Floor_Gun_Trap && ut->id <= UnitTypes::Special_Right_Wall_Flame_Trap);
+	}
 	// The four installation doors. Explicit ids (not a range) to match the order
 	// validation at case Orders::OpenDoor, and because the door ids are not
 	// contiguous with each other in UnitTypes.
@@ -2321,13 +2329,13 @@ struct state_functions {
 			case UnitTypes::Protoss_Dragoon:
 				return player_has_upgrade(u->owner, UpgradeTypes::Singularity_Charge) ? 64 : 0;
 			case UnitTypes::Hero_Fenix_Dragoon:
-				return 64;
+				return game_st.qol.original_rules ? 0 : 64;
 			case UnitTypes::Terran_Goliath:
 			case UnitTypes::Terran_Goliath_Turret:
 				return w->id == WeaponTypes::Hellfire_Missile_Pack && player_has_upgrade(u->owner, UpgradeTypes::Charon_Boosters) ? 96 : 0;
 			case UnitTypes::Hero_Alan_Schezar:
 			case UnitTypes::Hero_Alan_Schezar_Turret:
-				return w->id == WeaponTypes::Hellfire_Missile_Pack_Alan_Schezar ? 96 : 0;
+				return w->id == WeaponTypes::Hellfire_Missile_Pack_Alan_Schezar && !game_st.qol.original_rules ? 96 : 0;
 			default:
 				return 0;
 			};
@@ -2492,6 +2500,7 @@ struct state_functions {
 			int distance = units_distance(main_unit, target);
 			if (distance > max_distance) continue;
 			if (min_distance && distance <= min_distance) continue;
+			if (ai_rejects_chase(u, target)) continue;
 			if (!can_turn) {
 				if (!attacking_unit->unit_type->ground_weapon) error("get_default_priority_targets: null ground weapon");
 				if (!unit_target_in_attack_angle(attacking_unit, target->sprite->position, attacking_unit->unit_type->ground_weapon)) continue;
@@ -2572,11 +2581,16 @@ struct state_functions {
 		u->move_target_timer = 15;
 	}
 
+	// the AI's soldiers think again, everyone else idles
+	const order_type_t* idle_order(const unit_t* u) const {
+		if (!ut_worker(u) && ai_ctrl(u)) return get_order_type(Orders::ComputerAI);
+		return u->unit_type->return_to_idle;
+	}
 	void order_done(unit_t* u, order_target_t target = {}) {
 		if (!u->order_queue.empty()) {
 			u->user_action_flags |= 1;
 			activate_next_order(u);
-		} else set_unit_order(u, u->unit_type->return_to_idle, target);
+		} else set_unit_order(u, idle_order(u), target);
 	}
 
 	void set_next_target_waypoint(flingy_t* u, xy pos) {
@@ -2833,8 +2847,9 @@ struct state_functions {
 				p->connected_unit = nullptr;
 				xy pos = u->sprite->position;
 				bool fits = is_in_map_bounds(pos) && ~st.tiles[tile_index(pos)].flags & tile_t::flag_occupied && unit_type_can_fit_at(p->unit_type, pos);
-				move_unit(p, fits ? pos : p->building.powerup.origin);
-				show_unit(p);
+				if (!fits) pos = p->building.powerup.origin;
+				auto r = find_unit_placement(p, pos, map_bounds(), false);
+				move_unit(p, r.first ? r.second : pos);
 				set_unit_order(p, get_order_type(Orders::PowerupIdle));
 			}
 			// A (#144): tear down the carried image mounted in order_PowerupIdle.
@@ -2843,66 +2858,38 @@ struct state_functions {
 		u->carrying_flags &= 3;
 	}
 
-	// A (#144): a powerup on the ground idles in Orders::PowerupIdle (measured:
-	// Young Chrysalis units.dat human/computer_ai_idle = 97 = PowerupIdle). Each
-	// frame, if a worker was explicitly sent to this powerup (order_target.unit
-	// == u) and has reached it, that worker picks it up: the powerup is hidden and
-	// linked via worker.powerup, so the "bring powerup to location" trigger
-	// (trigger_unit_pred through worker.powerup) then sees it wherever the carrier
-	// goes. Gating on order_target.unit avoids a worker that merely walks past.
+	// A carried powerup is hidden and linked via worker.powerup, so a trigger's "bring" sees it where the carrier is.
 	void order_PowerupIdle(unit_t* u) {
 		if (!ut_powerup(u)) return;
-		if (u->connected_unit) return;   // already being carried
-		for (int p = 0; p != 12; ++p) {
-			for (auto i = st.player_units[p].begin(); i != st.player_units[p].end(); ++i) {
-				unit_t* w = &*i;
-				if (!ut_worker(w) || !u_completed(w) || unit_dying(w)) continue;
-				if (w->worker.powerup) continue;
-				if ((w->carrying_flags & ~3) != 0) continue;
-				// Pickup is a DELIBERATE act: the worker must have been right-clicked
-				// onto THIS powerup. get_default_order case 1 (3916) returns Move for a
-				// powerup target, and a move-to-unit sets order_target.unit == the
-				// powerup (17539) -- that is the signal, exactly as the header comment
-				// always intended. The earlier pure-72px-proximity gate was wrong: it
-				// grabbed ANY idle worker merely standing on the powerup, so The Big
-				// Push's Psi Emitter -- created directly on top of the player's SCV via
-				// MoveLocation (terran08 TRIG#1) -- was snatched invisibly at frame 1
-				// and never seen on the map ("psi emiteris nera spawnintas ant mapo").
-				// It also broke the real-game path everywhere else: a move-to-unit
-				// stops at the target's collision radius (~189px short for a large
-				// powerup), well outside 72px, so a normal right-click never picked
-				// anything up -- only powerups spawned on top of a worker did.
-				if (w->order_target.unit != u) continue;
-				// order_target.unit == u persists through the whole approach (order_Move
-				// clears it only on arrival), so this distance test races nothing.
-				// Accept the pickup anywhere within the move-to-unit stop reach.
-				xy d = w->sprite->position - u->sprite->position;
-				if ((int)(d.x * d.x + d.y * d.y) > 220 * 220) continue;
-				// A (#144): a powerup's own ground image (IMAGEID_Flag..Khaydarin_Crystal,
-				// Uraj..Khalis -- exactly the range destroy_carrying_images sweeps) doubles
-				// as its carried image. Read it before hide_unit, then mount it on the
-				// carrier's sprite with the special (carry) offset, mirroring the mineral/gas
-				// gather path -- otherwise the powerup is carried invisibly (user: Psi Emitter
-				// "nematau" in The Big Push). Destroyed again in drop_carried_items.
-				const image_type_t* powerup_image = (u->sprite && u->sprite->main_image)
-					? u->sprite->main_image->image_type : nullptr;
-				w->worker.powerup = u;
-				w->carrying_flags |= 4;
-				u->connected_unit = w;
-				hide_unit(u);
-				if (powerup_image) {
-					image_t* image = create_image(powerup_image, w->sprite, {}, image_order_above);
-					if (image) {
-						if (!i_flag(image, image_t::flag_uses_special_offset)) {
-							i_set_flag(image, image_t::flag_uses_special_offset);
-							update_image_special_offset(image);
-						}
-					}
-				}
-				return;
-			}
+		if (us_hidden(u)) show_unit(u);
+		// the first worker within 24 pixels picks it up, sent there or not
+		unit_t* w = nullptr;
+		for (unit_t* n : find_units(square_at(u->sprite->position, 24))) {
+			if (!ut_worker(n) || !u_completed(n) || u_burrowed(n) || u_hallucination(n) || unit_dying(n) || n->worker.powerup) continue;
+			if (unit_is(u, UnitTypes::Powerup_Flag) && n->owner == u->owner) continue;
+			w = n;
+			break;
+		}
+		if (!w) return;
+		if (w->carrying_flags) {
+			destroy_carrying_images(w);
+			w->carrying_flags = 0;
+		}
+		// the ground image doubles as the carried one
+		const image_type_t* powerup_image = u->sprite->main_image ? u->sprite->main_image->image_type : nullptr;
+		w->worker.powerup = u;
+		w->carrying_flags |= 4;
+		u->connected_unit = w;
+		hide_unit(u);
+		set_unit_order(u, get_order_type(Orders::Nothing));
+		if (!powerup_image) return;
+		image_t* image = create_image(powerup_image, w->sprite, {}, image_order_above);
+		if (image && !i_flag(image, image_t::flag_uses_special_offset)) {
+			i_set_flag(image, image_t::flag_uses_special_offset);
+			update_image_special_offset(image);
 		}
 	}
+
 
 	bool has_available_supply_for(int owner, const unit_type_t* unit_type, bool show_error = false) const {
 		if (ut_flag(unit_type, (unit_type_t::flags_t)0x1000000)) return true;
@@ -3838,8 +3825,10 @@ struct state_functions {
 		if (!u_ready_to_attack(u)) return;
 		unit_t* target = u->order_target.unit;
 		int target_priority = std::numeric_limits<int>::max();
+		const bool ai = ai_ctrl(u) != 0; // the AI's own choice comes before the nearest target
 		if (target) {
-			if (unit_can_attack_target(u, target)) {
+			if (ai && !unit_target_is_enemy(u, target)) return;
+			if (unit_can_attack_target(u, target) && !ai_rejects_chase(u, target)) {
 				target_priority = unit_target_attack_priority(u, target);
 				if (target_priority == 0) {
 					if (unit_target_in_weapon_movement_range(u, target)) return;
@@ -3849,7 +3838,7 @@ struct state_functions {
 		}
 		unit_t* auto_target = u->auto_target_unit;
 		if (auto_target) {
-			if (unit_can_attack_target(u, auto_target) && unit_target_is_enemy(u, auto_target)) {
+			if (unit_can_attack_target(u, auto_target) && unit_target_is_enemy(u, auto_target) && !ai_rejects_chase(u, auto_target)) {
 				int auto_target_priority = unit_target_attack_priority(u, auto_target);
 				if (auto_target_priority == 0) {
 					if (!unit_target_in_weapon_movement_range(u, auto_target)) auto_target_priority = 1;
@@ -3861,6 +3850,7 @@ struct state_functions {
 			} else u->auto_target_unit = nullptr;
 		}
 		if (!target || target_priority != 0) {
+			if (ai && ai_update_target(u, 0, true, false)) return;
 			unit_t* new_target = find_acquire_target(u);
 			if (new_target && unit_target_attack_priority(u, new_target) < target_priority) {
 				target = new_target;
@@ -3878,12 +3868,13 @@ struct state_functions {
 
 	bool attack_unit_move_in_range(unit_t* u) {
 		unit_t* target = u->order_target.unit;
+		const bool ai = ai_ctrl(u) != 0;
 		if (!unit_can_attack_target(u, target)) {
 			if (!target || u_ready_to_attack(u)) {
 				stop_unit(u);
 				order_done(u);
 			} else {
-				queue_order_front(u, get_order_type(Orders::Move), target->sprite->position);
+				if (!ai) queue_order_front(u, get_order_type(Orders::Move), target->sprite->position);
 				order_done(u);
 			}
 			return false;
@@ -3898,7 +3889,9 @@ struct state_functions {
 			return true;
 		} else {
 			if (unit_target_out_of_max_range(u, target)) {
-				if ((unit_is_at_move_target(u) && u_immovable(u)) || (u_ready_to_attack(u) && !u_status_flag(u, unit_t::status_flag_8) && !u_flying(u) && u_flying(u->order_target.unit))) {
+				const bool blocked = (unit_is_at_move_target(u) && u_immovable(u)) || (ai && ai_point_unreachable(u, target->sprite->position));
+				if (ai && blocked && ai_update_target(u, 0, true, false)) return false;
+				if (blocked || (!ai && u_ready_to_attack(u) && !u_status_flag(u, unit_t::status_flag_8) && !u_flying(u) && u_flying(u->order_target.unit))) {
 					stop_unit(u);
 					set_next_target_waypoint(u, u->move_target.pos);
 					order_done(u);
@@ -3979,6 +3972,7 @@ struct state_functions {
 		if (is_morphing) {
 			u_set_status_flag(u, unit_t::status_flag_completed);
 		}
+		ai_guard_detach(u, false);
 		increment_unit_counts(u, -1);
 		if (u_completed(u)) add_completed_unit(u, -1, false);
 		st.player_units[u->owner].remove(*u);
@@ -4005,11 +3999,12 @@ struct state_functions {
 			}
 		}
 		if (unit_race(u) == race_t::protoss && u_grounded_building(u)) st.update_psionic_matrix = true;
+		ai_guard_attach(u);
 		unit_t* turret = unit_turret(u);
 		if (turret) set_unit_owner(u->subunit, owner, increment_score);
 		update_unit_speed_upgrades(u);
-		if (ut_worker(u) && u->worker.gather_target && unit_is(u->worker.gather_target, UnitTypes::Powerup_Flag)) {
-			if (owner >= 8 || owner == u->worker.gather_target->owner) drop_carried_items(u);
+		if (ut_worker(u) && u->worker.powerup && unit_is(u->worker.powerup, UnitTypes::Powerup_Flag)) {
+			if (owner >= 8 || owner == u->worker.powerup->owner) drop_carried_items(u);
 		}
 	}
 
@@ -4261,7 +4256,7 @@ struct state_functions {
 		if (u->subunit) move_unit(u->subunit, pos);
 		iscript_run_to_idle(u);
 		unit_unload_impl(u, false);
-		set_unit_order(u, u->unit_type->return_to_idle);
+		set_unit_order(u, idle_order(u));
 		if (!u_grounded_building(container)) {
 			if (unit_is(u, UnitTypes::Protoss_Reaver)) u->main_order_timer = 30;
 			else {
@@ -4499,6 +4494,8 @@ struct state_functions {
 				set_unit_order(u, get_order_type(Orders::RescuePassive));
 			} else if (st.players[new_owner].controller == player_t::controller_neutral) {
 				set_unit_order(u, get_order_type(Orders::Neutral));
+			} else if (st.players[new_owner].controller == player_t::controller_computer_game) {
+				set_unit_order(u, u->unit_type->computer_ai_idle);
 			} else {
 				set_unit_order(u, u->unit_type->human_ai_idle);
 			}
@@ -4654,6 +4651,7 @@ struct state_functions {
 		return false;
 	}
 	void burrow_initial_unit(unit_t* u) {
+		sprite_run_anim(u->sprite, iscript_anims::SpecialState2);
 		for (image_t* image : ptr(u->sprite->images)) {
 			if (image->image_type->always_visible) continue;
 			hide_image(image);
@@ -4663,8 +4661,6 @@ struct state_functions {
 		set_secondary_order(u, get_order_type(Orders::Cloak));
 		u->detected_flags = 0x80000000;
 		set_unit_order(u, get_order_type(Orders::Burrowed));
-		u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
-		order_done(u);
 	}
 	void cloak_initial_unit(unit_t* u) {
 		set_secondary_order(u, get_order_type(Orders::Cloak));
@@ -4929,6 +4925,32 @@ struct state_functions {
 
 	unit_t* find_medic_target(const unit_t* u) const {
 		if (!unit_can_use_tech(u, get_tech_type(TechTypes::Healing))) return nullptr;
+		if (ai_ctrl(u)) { // the AI's nearest wounded anywhere; what others heal is left out only once a Medic is wounded itself
+			a_vector<unit_t*> hurt;
+			const unit_t* medic = nullptr;
+			for (unit_t* n : ptr(st.player_units[u->owner])) {
+				if (!unit_dying(n) && !us_hidden(n) && u_completed(n) && !n->is_being_healed && medic_can_heal_target(u, n)) {
+					hurt.push_back(n);
+					if (!medic && unit_is(n, UnitTypes::Terran_Medic)) medic = n;
+				}
+			}
+			bool on = false;
+			if (medic) for (const unit_t* n : ptr(st.player_units[u->owner])) {
+				if (n == medic) on = true;
+				if (!on) continue;
+				const unit_t* t = nullptr;
+				if (n->order_type->id == Orders::MedicHeal) t = n->order_target.unit;
+				else if (!n->order_queue.empty() && n->order_queue.front().order_type->id == Orders::MedicHeal) t = n->order_queue.front().target.unit;
+				for (auto& h : hurt) if (h && h == t) { h = nullptr; break; }
+			}
+			unit_t* best = nullptr;
+			int bd = 99999999;
+			for (unit_t* n : hurt) {
+				int d = n ? xy_length(n->sprite->position - u->sprite->position) : bd;
+				if (d < bd) { bd = d; best = n; }
+			}
+			return best;
+		}
 		return find_nearest_unit(u, square_at(u->sprite->position, 160), [&](unit_t* target) {
 			if (target->is_being_healed) return false;
 			return medic_can_heal_target(u, target);
@@ -5405,28 +5427,100 @@ struct state_functions {
 		order_PlayerGuard(u);
 	}
 
-	// v0.83.014 (G4b) -- GROUNDED RECONSTRUCTION, behaviour GUESSED and
-	// UNVERIFIED. There is no reference: upstream openbw error()s this order,
-	// and the firing logic lived in StarCraft.exe, not in any data file. What
-	// IS measured (tools/datdump on units.dat): the floor/wall traps idle in
-	// this order (167 Hidden Gun) with weapon 130, i.e. a trap is a stationary
-	// auto-attacker. So this reuses the SHIPPED Guard acquisition
-	// (find_acquire_target + auto_attack_target) rather than inventing target
-	// logic or constants -- the acquisition range and weapon come from the
-	// trap's own .dat. The cloak/reveal pass (HideTrap/RevealTrap) is left
-	// cosmetic. Correctness (does it fire at the right things, at the right
-	// time) is NOT confirmed and needs a trap map on hardware; determinism and
-	// no-crash ARE confirmed by aidump savetest.
+	void hide_trap(unit_t* u) {
+		u_set_status_flag(u, unit_t::status_flag_cloaked);
+		u_set_status_flag(u, unit_t::status_flag_requires_detector);
+		u->detected_flags = 0x80000000;
+		u->secondary_order_timer = 0;
+	}
+	bool unit_is_floor_trap(const unit_t* u) const {
+		return unit_is(u, UnitTypes::Special_Floor_Missile_Trap) || unit_is(u, UnitTypes::Special_Floor_Gun_Trap);
+	}
+	bool unit_is_low_doodad(const unit_t* u) const { return unit_is_floor_trap(u) || unit_is_door(u); }
+	void doodad_done(unit_t* u) {
+		if (u->order_queue.empty()) set_unit_order(u, u->unit_type->return_to_idle);
+		u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
+		order_done(u);
+	}
+	// a trap waits hidden, shows itself, attacks and hides again
 	void order_HiddenGun(unit_t* u) {
-		if (!unit_autoattack(u)) {
-			if (u->main_order_timer == 0) {
-				u->main_order_timer = 15;
-				if (unit_target_acquisition_range(u) != 0) {
-					unit_t* target = find_acquire_target(u);
-					if (target) auto_attack_target(u, target);
-				}
-			}
+		if (u->order_state == 0) {
+			u_set_status_flag(u, unit_t::status_flag_no_collide);
+			if (unit_is_floor_trap(u)) u->sprite->elevation_level = 0;
+			hide_trap(u);
+			u->order_state = 1;
+		} else if (u->order_state == 1 && !unit_is_disabled(u) && u->main_order_timer == 0) {
+			u->main_order_timer = 15;
+			unit_t* target = find_acquire_random_target(u);
+			if (!target) return;
+			u_unset_status_flag(u, unit_t::status_flag_no_collide);
+			if (unit_is_floor_trap(u)) u->sprite->elevation_level = u->unit_type->elevation_level;
+			u_unset_status_flag(u, unit_t::status_flag_cloaked);
+			u_unset_status_flag(u, unit_t::status_flag_requires_detector);
+			u->secondary_order_timer = 0;
+			set_unit_order(u, get_order_type(Orders::RevealTrap));
+			set_queued_order(u, false, u->unit_type->attack_unit, {target->sprite->position, target});
+			set_queued_order(u, false, get_order_type(Orders::HideTrap), {});
 		}
+	}
+	void order_RevealTrap(unit_t* u) {
+		if (u->order_state == 0) {
+			sprite_run_anim(u->sprite, iscript_anims::SpecialState1);
+			u->order_signal &= ~1;
+			u->order_state = 1;
+		} else if (u->order_state == 1 && u->order_signal & 1) {
+			u->order_signal &= ~1;
+			doodad_done(u);
+		}
+	}
+	void order_HideTrap(unit_t* u) {
+		if (u->order_state == 0) {
+			unit_t* target = unit_is_disabled(u) ? nullptr : find_acquire_random_target(u);
+			if (target) {
+				set_unit_order(u, u->unit_type->attack_unit, target);
+				set_queued_order(u, false, get_order_type(Orders::HideTrap), {});
+				u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
+				order_done(u);
+				return;
+			}
+			sprite_run_anim(u->sprite, iscript_anims::SpecialState2);
+			u->order_signal &= ~1;
+			u->order_state = 1;
+		} else if (u->order_state == 1 && u->order_signal & 1) {
+			u->order_signal &= ~1;
+			doodad_done(u);
+		}
+	}
+	// a door waits for its animation in CloseDoor / OpenDoor, anything else is done at once
+	void order_switch_doodad(unit_t* u, bool enable) {
+		if (unit_is_disabled(u)) return doodad_done(u);
+		if (u_iscript_nobrk(u)) return;
+		sprite_run_anim(u->sprite, enable ? iscript_anims::Enable : iscript_anims::Disable);
+		if (unit_is_low_doodad(u)) u->sprite->elevation_level = enable ? u->unit_type->elevation_level : 1;
+		if (unit_is_door(u)) {
+			play_sound(enable ? u->unit_type->last_what_sound : u->unit_type->first_what_sound, u);
+			queue_order_front(u, get_order_type(enable ? Orders::CloseDoor : Orders::OpenDoor), {});
+			u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
+			order_done(u);
+			return;
+		}
+		if (!enable) {
+			hide_trap(u);
+			u_set_status_flag(u, unit_t::status_flag_disabled);
+		}
+		doodad_done(u);
+	}
+	void order_switch_door(unit_t* u, bool open) {
+		if (~u->order_signal & 1) return;
+		u->order_signal &= ~1;
+		u_set_status_flag(u, unit_t::status_flag_no_collide, open);
+		u->sprite->elevation_level = open ? 1 : u->unit_type->elevation_level;
+		set_unit_order(u, u->unit_type->return_to_idle);
+		if (open) u_set_status_flag(u, unit_t::status_flag_disabled);
+		u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
+		order_done(u);
+		if (open) for (unit_t* n : ptr(st.visible_units)) u_unset_status_flag(n, unit_t::status_flag_ai_unreachable); // new ways to walk
+		else check_unit_collision(u);
 	}
 
 	void order_Move(unit_t* u) {
@@ -5554,7 +5648,7 @@ struct state_functions {
 	}
 
 	void order_MiningMinerals(unit_t* u) {
-		if (!ut_worker(u)) error("order_MiningMinerals: unit is not a worker");
+		if (!ut_worker(u)) return order_done(u); // a command can put the order on any unit
 		unit_t* target = u->order_target.unit;
 		if (target && unit_is_mineral_field(target)) {
 			set_unit_gathering(u);
@@ -5752,7 +5846,7 @@ struct state_functions {
 			u->order_state = 1;
 		} else if (u->order_state == 1) {
 			if (unit_is_at_move_target(u)) {
-				if (u->build_queue.empty()) error("order_PlaceBuilding: empty build queue");
+				if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 				const unit_type_t* unit_type = u->build_queue.front();
 				auto can_build = [&]() {
 					if (u_immovable(u)) return false;
@@ -6057,7 +6151,7 @@ struct state_functions {
 	}
 
 	void order_HarvestGas(unit_t* u) {
-		if (!ut_worker(u)) error("order_HarvestGas: unit is not a worker");
+		if (!ut_worker(u)) return order_done(u); // a command can put the order on any unit
 		unit_t* target = u->order_target.unit;
 		if (us_hidden(u) || (target && unit_can_gather_gas(u, target) && (u->carrying_flags == 0 || u->carrying_flags & 3))) {
 			set_unit_gathering(u);
@@ -6100,7 +6194,7 @@ struct state_functions {
 	}
 
 	void order_Repair(unit_t* u) {
-		if (!ut_worker(u)) error("order_Repair: unit is not a worker");
+		if (!ut_worker(u)) return order_done(u); // a command can put the order on any unit
 		unit_t* target = u->order_target.unit;
 		if (!target || target->hp >= unit_max_hp(target) || target->stasis_timer || u_loaded(target) || !ut_mechanical(target) || !u_completed(target)) {
 			sprite_run_anim(u->sprite, iscript_anims::WalkingToIdle);
@@ -6584,7 +6678,7 @@ struct state_functions {
 			u->order_state = 1;
 		}
 		unit_t* turret = unit_turret(u);
-		if (!turret) error("order_Sieging: null turret");
+		if (!turret) return order_done(u); // a command can put the order on any unit
 		if (u->order_state == 1) {
 			if (!u_movement_flag(u, 2) && !u_movement_flag(turret, 2) && !u_iscript_nobrk(turret)) {
 				set_next_target_waypoint(u, to_xy(u->exact_position + direction_xy(8_dir * u->unit_type->unit_direction, 16)));
@@ -6628,7 +6722,7 @@ struct state_functions {
 
 	void order_Unsieging(unit_t* u) {
 		unit_t* turret = unit_turret(u);
-		if (!turret) error("order_Unsieging: null turret");
+		if (!turret) return order_done(u); // a command can put the order on any unit
 		if (u->order_state == 0) {
 			if (!unit_is_sieged_tank(u)) {
 				order_done(u);
@@ -6686,7 +6780,7 @@ struct state_functions {
 		if (target) {
 			queue_order_front(u, get_order_type(Orders::PickupTransport), {target->sprite->position, target});
 			activate_next_order(u);
-		}
+		} else if (ai_ctrl(u)) set_unit_order(u, get_order_type(Orders::ComputerAI));
 	}
 
 	void order_PickupTransport(unit_t* u) {
@@ -7042,7 +7136,6 @@ struct state_functions {
 			u->order_state = 1;
 		} else if (u->order_state == 1) {
 			if (unit_position_is_visible(u, u->order_target.pos)) {
-				if (!u->order_unit_type) error("order_RightClickAction: null unit type");
 				const unit_type_t* target_unit_type = u->order_unit_type;
 				xy pos = u->order_target.pos;
 				unit_t* target = find_unit_noexpand({pos - xy(96, 96), pos + xy(96, 96)}, [&](unit_t* n) {
@@ -7407,7 +7500,12 @@ struct state_functions {
 		if (target) {
 			set_unit_order(u, get_order_type(Orders::MedicHeal), target);
 			move_to_target(u, target);
+			return;
 		}
+		int c = ai_ctrl(u);
+		if (!c) return;
+		if (c != 1) set_unit_order(u, get_order_type(Orders::ComputerAI));
+		else if (ai_guard_of(u)->home != u->sprite->position) set_unit_order(u, get_order_type(Orders::ComputerReturn), ai_guard_of(u)->home);
 	}
 
 	void order_MedicHoldPosition(unit_t* u) {
@@ -7441,7 +7539,7 @@ struct state_functions {
 	}
 
 	void order_NukeTrain(unit_t* u) {
-		if (!unit_is(u, UnitTypes::Terran_Nuclear_Silo)) error("order_NukeTrain: unit is not a nuclear silo");
+		if (!unit_is(u, UnitTypes::Terran_Nuclear_Silo)) return order_done(u); // a command can put the order on any unit
 		if (u->order_state == 0) {
 			if (u->current_build_unit) {
 				u->building.silo.nuke = u->current_build_unit;
@@ -7566,7 +7664,7 @@ struct state_functions {
 	}
 
 	void order_NukeTrack(unit_t* u) {
-		if (!unit_is_ghost(u)) error("order_NukeTrack: unit is not a ghost");
+		if (!unit_is_ghost(u)) return order_done(u); // a command can put the order on any unit
 		if (u->order_state == 0) {
 			sprite_run_anim(u->sprite, iscript_anims::SpecialState1);
 			xy pos;
@@ -7633,19 +7731,19 @@ struct state_functions {
 	}
 
 	void order_InitCreepGrowth(unit_t* u) {
+		set_unit_order(u, idle_order(u));
 		set_secondary_order(u, get_order_type(Orders::SpreadCreep));
-		set_unit_order(u, u->unit_type->return_to_idle);
 	}
 
 	void order_ZergUnitMorph(unit_t* u) {
-		if (u->build_queue.empty()) error("order_ZergUnitMorph: empty build queue");
+		if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 		const unit_type_t* unit_type = u->build_queue.front();
 		if (u->order_state == 0) {
 			const unit_type_t* egg_type = nullptr;
 			if (unit_is(u, UnitTypes::Zerg_Larva)) egg_type = get_unit_type(UnitTypes::Zerg_Egg);
 			else if (unit_is(u, UnitTypes::Zerg_Hydralisk)) egg_type = get_unit_type(UnitTypes::Zerg_Lurker_Egg);
 			else if (unit_is(u, UnitTypes::Zerg_Mutalisk)) egg_type = get_unit_type(UnitTypes::Zerg_Cocoon);
-			if (!egg_type) error("order_ZergUnitMorph: no egg type");
+			if (!egg_type) return order_done(u); // a command can put the order on any unit
 			if (!has_available_supply_for(u->owner, unit_type, true)) {
 				cancel_build_queue(u);
 				set_unit_order(u, u->unit_type->return_to_idle);
@@ -7735,7 +7833,7 @@ struct state_functions {
 	}
 
 	void order_DroneLand(unit_t* u) {
-		if (u->build_queue.empty()) error("order_DroneLand: empty build queue");
+		if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 		const unit_type_t* build_type = u->build_queue.front();
 		if (u->order_state == 0) {
 			xy pos = u->order_target.pos - xy(0, 7);
@@ -7806,7 +7904,7 @@ struct state_functions {
 	}
 
 	void order_DroneBuild(unit_t* u) {
-		if (u->build_queue.empty()) error("order_DroneBuild: empty build queue");
+		if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 		const unit_type_t* build_type = u->build_queue.front();
 		auto done = [&]() {
 			if (u->sprite->images.back().modifier == 10) u->sprite->images.back().offset.y = 7;
@@ -7913,7 +8011,7 @@ struct state_functions {
 	}
 
 	void order_ZergBuildingMorph(unit_t* u) {
-		if (u->build_queue.empty()) error("order_ZergBuildingMorph: empty build queue");
+		if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 		const unit_type_t* build_type = u->build_queue.front();
 		if (!has_available_supply_for(u->owner, build_type, true) || !has_available_resources_for(u->owner, build_type, true)) {
 			set_queued_order(u, false, u->unit_type->return_to_idle, {});
@@ -7993,6 +8091,9 @@ struct state_functions {
 			queue_order(std::next(u->order_queue.begin()), u, get_order_type(Orders::ZergUnitMorph), {});
 			u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
 			order_done(u);
+		} else if (u->main_order_timer == 0 && ai_ctrl(u)) {
+			u->main_order_timer = 7;
+			if (!ai_cast_spell(u, false)) ai_update_target(u, 0, true, false);
 		}
 	}
 
@@ -8183,7 +8284,7 @@ struct state_functions {
 		if (unit_addon(u)) building_abandon_addon(u);
 		if (unit_is_factory(u)) u->building.rally.unit = u;
 		const unit_type_t* new_type = u->unit_type->infestation_unit;
-		if (!units_share_unions(u->unit_type, new_type)) error("order_InfestedCommandCenter: can't change unit type due to unions mismatch");
+		if (!units_share_unions(u->unit_type, new_type)) return order_done(u); // a command can put the order on any unit
 		// todo: update scores
 		increment_unit_counts(u, -1);
 		if (u_completed(u)) add_completed_unit(u, -1, false);
@@ -8286,7 +8387,7 @@ struct state_functions {
 			set_next_target_waypoint(u, u->order_target.pos);
 			u->order_state = 1;
 		} else if (u->order_state == 1 || u->order_state == 2) {
-			if (u->build_queue.empty()) error("order_PlaceProtossBuilding: empty build queue");
+			if (u->build_queue.empty()) return order_done(u); // a command can put the order on any unit
 			const unit_type_t* build_type = u->build_queue.front();
 			if (u->order_state == 2 && u_movement_flag(u, 2)) return;
 			int d = 70;
@@ -8392,7 +8493,7 @@ struct state_functions {
 	}
 
 	void order_InitializePsiProvider(unit_t* u) {
-		if (!unit_is(u, UnitTypes::Protoss_Pylon)) error("order_InitializePsiProvider: unit is not a pylon");
+		if (!unit_is(u, UnitTypes::Protoss_Pylon)) return order_done(u); // a command can put the order on any unit
 		if (!u->building.pylon.psionic_matrix_link.first) {
 			st.psionic_matrix_units.push_front(*u);
 			sprite_t* s = create_sprite(get_sprite_type(SpriteTypes::SPRITEID_Psi_Field_Right_Upper), u->sprite->position, 0);
@@ -8489,6 +8590,23 @@ struct state_functions {
 				order_done(u);
 			}
 		}
+	}
+
+	// a unit without a free place stays where it was, a moved one ends its order
+	void trigger_place_unit(unit_t* u, xy dest) {
+		int t = (int)u->unit_type->id;
+		if (us_hidden(u) || t == (int)UnitTypes::Terran_Nuclear_Missile || t == (int)UnitTypes::Spell_Dark_Swarm || unit_is_floor_trap(u)) return;
+		unit_finder_remove(u);
+		auto r = find_unit_placement(u, dest, false);
+		if (!r.first) {
+			unit_finder_insert(u);
+			return;
+		}
+		if (u_flying(u)) decrement_repulse_field(u);
+		reset_movement_state(u);
+		move_unit(u, r.second);
+		refresh_unit_position(u);
+		if (u_completed(u)) order_done(u);
 	}
 
 	void order_CastRecall(unit_t* u) {
@@ -8740,7 +8858,7 @@ struct state_functions {
 	}
 
 	void order_Reaver(unit_t* u) {
-		if (!unit_is_reaver(u)) error("order_Reaver: unit is not a reaver");
+		if (!unit_is_reaver(u)) return order_done(u); // a command can put the order on any unit
 		int range = 32 * unit_target_acquisition_range(u);
 		if (carrier_reaver_attack(u, range, range * 2))  {
 			set_next_target_waypoint(u, u->order_target.pos);
@@ -8800,7 +8918,7 @@ struct state_functions {
 				if (unit_target_in_range(u, target, 256) && u_movement_flag(target, 2)) crappy_move_to_target(u, target);
 				else try_follow_unit(u, target);
 				const weapon_type_t* w = u->unit_type->ground_weapon;
-				if (!w) error("order_ScarabAttack: no ground weapon");
+				if (!w) return order_done(u); // a command can put the order on any unit
 				is_at_target = unit_target_in_range(u, target, w->inner_splash_radius / 2);
 			} else {
 				is_at_target = unit_is_at_move_target(u);
@@ -8819,7 +8937,7 @@ struct state_functions {
 	}
 
 	void order_ReaverStop(unit_t* u) {
-		if (!unit_is_reaver(u)) error("order_ReaverStop: unit is not a reaver");
+		if (!unit_is_reaver(u)) return order_done(u); // a command can put the order on any unit
 		stop_unit(u);
 		set_next_target_waypoint(u, u->move_target.pos);
 		for (unit_t* n : ptr(u->reaver.outside_units)) {
@@ -9032,7 +9150,6 @@ struct state_functions {
 			order_NukeTrack(u);
 			return;
 		case Orders::WarpIn:
-			error("WarpIn");
 			return;
 		default:
 			break;
@@ -9178,8 +9295,7 @@ struct state_functions {
 			order_PlayerGuard(u);
 			break;
 		case Orders::BunkerGuard:
-			error("BunkerGuard");
-			break;
+			break; // the original has no case for it
 		case Orders::Move:
 			order_Move(u);
 			break;
@@ -9196,8 +9312,7 @@ struct state_functions {
 			order_AttackFixedRange(u);
 			break;
 		case Orders::Hover:
-			error("Hover");
-			break;
+			break; // the original has no case for it
 		case Orders::AttackMove:
 			order_AttackMove(u);
 			break;
@@ -9205,10 +9320,9 @@ struct state_functions {
 			order_InfestedCommandCenter(u);
 			break;
 		case Orders::UnusedNothing:
-			error("UnusedNothing");
-			break;
+			break; // the original has no case for it
 		case Orders::UnusedPowerup:
-			error("UnusedPowerup");
+			order_PowerupIdle(u);
 			break;
 		case Orders::TowerGuard:
 			order_TowerGuard(u);
@@ -9253,8 +9367,7 @@ struct state_functions {
 			order_EnterNydusCanal(u);
 			break;
 		case Orders::IncompleteWarping:
-			error("IncompleteWarping");
-			break;
+			break; // the original has no case for it
 		case Orders::Follow:
 			order_Follow(u);
 			break;
@@ -9274,7 +9387,13 @@ struct state_functions {
 			order_MoveToTargetOrder(u);
 			break;
 		case Orders::CarrierIgnore2:
-			error("CarrierIgnore2");
+			if (u->order_state == 0) {
+				set_unit_move_target(u, u->order_target.pos);
+				set_next_target_waypoint(u, u->order_target.pos);
+				u->order_state = 1;
+			}
+			if (unit_is_reaver(u)) order_Reaver(u);
+			else order_Carrier(u);
 			break;
 		case Orders::CarrierFight:
 			order_Carrier(u);
@@ -9310,8 +9429,7 @@ struct state_functions {
 			order_DroneLand(u);
 			break;
 		case Orders::DroneLiftOff:
-			error("DroneLiftOff");
-			break;
+			break; // the original has no case for it
 		case Orders::LiftingOff:
 			order_LiftingOff(u);
 			break;
@@ -9364,9 +9482,6 @@ struct state_functions {
 			order_Pickup4(u);
 			break;
 		case Orders::PowerupIdle:
-			// A (#144): a ground powerup checks each frame for a worker sent to
-			// pick it up. Previously fell through to the switch default (a no-op),
-			// which is why powerups sat un-pickable.
 			order_PowerupIdle(u);
 			break;
 		case Orders::WatchTarget:
@@ -9448,8 +9563,7 @@ struct state_functions {
 			order_CastRecall(u);
 			break;
 		case Orders::Teleport:
-			error("Teleport");
-			break;
+			break; // the original has no case for it
 		case Orders::CastScannerSweep:
 			order_CastScannerSweep(u);
 			break;
@@ -9493,8 +9607,8 @@ struct state_functions {
 			// v0.21 slice A: until the aiscript VM lands, computer units use
 			// Guard behavior (return fire, chase targets in range) instead of
 			// crashing. Buildings and workers idle like their human idle order.
-			if (u_grounded_building(u) || ut_worker(u)) set_unit_order(u, u->unit_type->human_ai_idle);
-			else if (ai_guards_on(u->owner) && !unit_is(u, UnitTypes::Zerg_Larva) && !unit_is_egg(u)) order_ComputerAI(u);
+			if (ut_worker(u) || (u_grounded_building(u) && !ai_guards_on(u->owner))) set_unit_order(u, u->unit_type->human_ai_idle);
+			else if (ai_guards_on(u->owner) && !unit_is_egg(u)) order_ComputerAI(u);
 			else set_unit_order(u, get_order_type(Orders::Guard));
 			break;
 		case Orders::AtkMoveEP:
@@ -9529,38 +9643,28 @@ struct state_functions {
 		case Orders::InitializePsiProvider:
 			order_InitializePsiProvider(u);
 			break;
-		// The installation door/trap orders. v0.83.002 stopped them throwing
-		// (they made The Jacobs Installation, The Amerigo, protoss06, expterran07
-		// unplayable). v0.83.012 animated doors via the "set doodad state"
-		// trigger. v0.83.014 closed the rest, grounded on tools/datdump:
-		//   - Door passability: set_unit_doodad_state toggles no_collide (doors
-		//     idle in Nothing; trigger-driven). Measured mechanism, verified
-		//     deterministic; walk-through still wants a hardware look.
-		//   - HiddenGun (order_HiddenGun, above): traps idle in THIS order, so it
-		//     is their firing loop -- reconstructed from the shipped Guard
-		//     acquisition. GUESSED behaviour, no upstream reference.
-		//   - opcode 35: implemented as a safe no-op in the interpreter (the trap
-		//     is its only user); see opc_setspawnframe.
-		// OpenDoor/CloseDoor/HideTrap/RevealTrap still idle: no unit idles in
-		// them (datdump), and the trigger path does not issue them.
 		case Orders::HiddenGun:
 			order_HiddenGun(u);
 			break;
-		// Doors idle in Nothing (measured); these orders exist but no unit idles
-		// in them -- they are trigger-issued transiently, and our trigger path
-		// goes straight through set_unit_doodad_state, so these stay idle.
-		// HideTrap/RevealTrap are the trap cloak pass, left cosmetic (traps idle
-		// in HiddenGun, not here).
 		case Orders::OpenDoor:
+			order_switch_door(u, true);
+			break;
 		case Orders::CloseDoor:
+			order_switch_door(u, false);
+			break;
 		case Orders::HideTrap:
+			order_HideTrap(u);
+			break;
 		case Orders::RevealTrap:
+			order_RevealTrap(u);
 			break;
 		case Orders::EnableDoodad:
-			error("EnableDoodad");
+			order_switch_doodad(u, true);
+			break;
+		case Orders::DisableDoodad:
+			order_switch_doodad(u, false);
 			break;
 		case Orders::WarpIn:
-			error("WarpIn");
 			break;
 		case Orders::MedicIdle:
 			order_MedicIdle(u);
@@ -13720,11 +13824,12 @@ struct state_functions {
 		if (unit_is(u, UnitTypes::Terran_Marine) && player_has_upgrade(u->owner, UpgradeTypes::U_238_Shells)) bonus = 1;
 		if (unit_is(u, UnitTypes::Zerg_Hydralisk) && player_has_upgrade(u->owner, UpgradeTypes::Grooved_Spines)) bonus = 1;
 		if (unit_is(u, UnitTypes::Protoss_Dragoon) && player_has_upgrade(u->owner, UpgradeTypes::Singularity_Charge)) bonus = 2;
-		if (unit_is(u, UnitTypes::Hero_Fenix_Dragoon)) bonus = 2;
+		const bool bw = !game_st.qol.original_rules;
+		if (unit_is(u, UnitTypes::Hero_Fenix_Dragoon) && bw) bonus = 2;
 		if (unit_is(u, UnitTypes::Terran_Goliath) && player_has_upgrade(u->owner, UpgradeTypes::Charon_Boosters)) bonus = 3;
 		if (unit_is(u, UnitTypes::Terran_Goliath_Turret) && player_has_upgrade(u->owner, UpgradeTypes::Charon_Boosters)) bonus = 3;
-		if (unit_is(u, UnitTypes::Hero_Alan_Schezar)) bonus = 3;
-		if (unit_is(u, UnitTypes::Hero_Alan_Schezar_Turret)) bonus = 3;
+		if (unit_is(u, UnitTypes::Hero_Alan_Schezar) && bw) bonus = 3;
+		if (unit_is(u, UnitTypes::Hero_Alan_Schezar_Turret) && bw) bonus = 3;
 		return u->unit_type->target_acquisition_range + bonus;
 	}
 
@@ -14166,7 +14271,7 @@ struct state_functions {
 			set_unit_order(u, get_order_type(u_in_bunker(u) ? Orders::BunkerGuard : Orders::Nothing));
 			return;
 		case Orders::UnusedPowerup:
-			error("hidden UnusedPowerup");
+			order_PowerupIdle(u);
 			return;
 		case Orders::Nothing:
 			return;
@@ -14179,10 +14284,7 @@ struct state_functions {
 			order_HarvestGas(u);
 			return;
 		case Orders::PowerupIdle:
-			// A (#144): a carried powerup is hidden and still holds PowerupIdle;
-			// while hidden it just waits (the carrier moves it), so this is a
-			// no-op rather than the old error stub.
-			return;
+			order_PowerupIdle(u); // a dropped one shows itself again
 			return;
 		case Orders::NukeLaunch:
 			order_NukeLaunch(u);
@@ -14212,7 +14314,6 @@ struct state_functions {
 			order_hidden_BunkerGuard(u);
 			break;
 		case Orders::EnterTransport:
-			error("hidden EnterTransport");
 			break;
 		case Orders::ComputerAI:
 			// Hidden computer units (in transports/bunkers) just wait, like
@@ -14702,6 +14803,7 @@ struct state_functions {
 		if (!st.ext_hero_respawns.empty()) ext_hero_respawn_due();
 		if (!game_st.ext_abilities.empty()) ext_ability_frame();
 		recede_creep();
+		process_ai(); // before the units and after the turn's commands
 
 		if (st.update_tiles_countdown == 0) st.update_tiles_countdown = 100;
 		--st.update_tiles_countdown;
@@ -14720,21 +14822,23 @@ struct state_functions {
 	}
 
 	void process_triggers() {
-		int timer_step = 42;
+		const int timer_step = game_st.trigger_frame_ms;
+		const bool legacy = game_st.qol.legacy_trigger_seconds;
 
-		if (st.countdown_timer_ms > 0 && !st.countdown_paused && !st.trigger_paused) {
-			st.countdown_timer_ms -= st.game->qol.legacy_trigger_seconds ? 42 : 62 + (st.current_frame & 1);   // 1000 ms per 16 frames
-			if (st.countdown_timer_ms < 0) st.countdown_timer_ms = 0;
+		// a wait or countdown that ends forces a trigger pass on the next frame
+		if (st.countdown_timer_ms > 0 && !st.countdown_paused && !st.trigger_paused && (legacy || st.current_frame % 16 == 0)) {
+			st.countdown_timer_ms = std::max(st.countdown_timer_ms - (legacy ? 42 : 1000), 0);
+			if (!st.countdown_timer_ms && !legacy) st.trigger_timer = 1;
 		}
 
 		for (size_t i = 0; i != 12; ++i) {
 			if (!st.trigger_waiting[i]) continue;
 			auto& t = st.trigger_wait_timers[i];
 			if (t == -1) continue;
-			if (t < timer_step) {
+			if (legacy ? t < timer_step : t <= timer_step) {
 				t = 0;
 				st.trigger_waiting[i] = false;
-				st.trigger_timer = 0;
+				st.trigger_timer = legacy ? 0 : 1;
 			} else {
 				t -= timer_step;
 			}
@@ -14873,7 +14977,6 @@ struct state_functions {
 		process_frame();
 		process_triggers();
 		if (st.oes.active) process_oescript();
-		process_ai();
 	}
 
 	void process_oescript() {
@@ -15534,7 +15637,7 @@ struct state_functions {
 
 	fp8 unit_armor(const unit_t* u) const {
 		fp8 r = fp8::integer(u->unit_type->armor);
-		if (unit_is_ultralisk(u) && player_has_upgrade(u->owner, UpgradeTypes::Chitinous_Plating)) r += fp8::integer(2);
+		if (unit_is_ultralisk(u) && !game_st.qol.original_rules && (ut_hero(u) || player_has_upgrade(u->owner, UpgradeTypes::Chitinous_Plating))) r += fp8::integer(2);
 		r += fp8::integer(player_upgrade_level(u->owner, u->unit_type->armor_upgrade));
 		if (u->hero >= 0) r += fp8::integer(ext_hero_bonus(u, &ext_hero_def::armor_per_level) + u->hero_attr[1] / ext_attr_agi_armor);
 		return r;
@@ -15903,66 +16006,20 @@ struct state_functions {
 		}
 	}
 
-	// Enable/disable a "doodad" unit -- installation doors, traps, and any
-	// building a trigger switches off. Deliberately mirrors the enable/disable
-	// half of update_psionic_matrix(): flag, idle, and the matching iscript
-	// animation, in that order. Used by trigger action 42 and by the THG2
-	// loader for units the map marks as starting disabled.
+	// trigger action 42 on a door, a trap or any other unit
 	void set_unit_doodad_state(unit_t* u, bool enable) {
-		if (!u || !u->sprite) return;
-		bool was_disabled = u_disabled(u);
-		if (enable == !was_disabled) return;
-		// v0.83.012: the v0.83.002 comment here claimed a door's Enable/Disable
-		// animation runs iscript opcode 35, so every door and trap was denied
-		// its animation. Measured, that was wrong. A census of the retail
-		// iscript.bin (the loader's own decoder, which knows the operand
-		// widths) finds opcode 35 exactly ONCE in the whole file: script 345,
-		// operand 20 -- and images.dat/sprites.dat/flingy.dat/units.dat trace
-		// script 345 to image 736 -> sprite 308 -> flingy 179 -> unit 203,
-		// Special_Floor_Missile_Trap, in its aiming loop next to attackwith and
-		// curdirectcondjmp.
-		//
-		// The doors run script 340/341, which use only playfram, wait, goto,
-		// end and sigorder. Their Enable animation steps frame 9 -> 0 and their
-		// Disable steps 0 -> 9, each ending in sigorder 1. So they can animate.
-		// Only the one trap still cannot.
-		bool animate = !unit_is(u, UnitTypes::Special_Floor_Missile_Trap);
-		if (enable) {
-			u_unset_status_flag(u, unit_t::status_flag_disabled);
-			if (u->subunit) u_unset_status_flag(u->subunit, unit_t::status_flag_disabled);
-			if (animate && u_completed(u)) sprite_run_anim(u->sprite, iscript_anims::Enable);
-		} else {
-			u_set_status_flag(u, unit_t::status_flag_disabled);
-			if (u->subunit) u_set_status_flag(u->subunit, unit_t::status_flag_disabled);
-			if (animate) {
-				iscript_run_to_idle(u);
-				if (u_completed(u)) sprite_run_anim(u->sprite, iscript_anims::Disable);
-			}
-		}
-		// v0.83.014 (G4b) -- door PASSABILITY.
-		//
-		// DIRECTION (measured): rendering CRDoor1.grp (image 742) frame by frame
-		// shows frame 0 is the full, tall CLOSED door (6057 opaque px) and frame 9
-		// a thin line on the floor -- the OPEN door retracted flush (~800 px). The
-		// Enable animation ends on frame 0 (census 9->0), Disable on frame 9. So
-		// enable == closed == blocks; disable == open == passable.
-		//
-		// MECHANISM (measured, corrected from the v0.83.012 note): the lever is
-		// status_flag_no_collide, NOT tile_t::flag_occupied. flag_occupied is only
-		// read by building placement and creep/larva spawn; walking-unit collision
-		// skips a unit when u_no_collide(n) (see the movement collision loop:
-		// `if (u_no_collide(n)) continue;`). Region contours are STATIC terrain,
-		// built once at load from tile passability -- a door is a UNIT, never part
-		// of the contours, so nothing needs rebuilding: an open door just has to
-		// leave unit collision. units.dat (tools/datdump) confirms doors idle in
-		// order 23 Nothing -- they are trigger-driven, so this is the whole path.
-		//
-		// So: open door -> no_collide on (units walk through); closed -> off.
-		// A unit standing where a door closes keeps its position; it collides
-		// again on its next move (BW does not eject it either).
-		if (unit_is_door(u)) {
-			u_set_status_flag(u, unit_t::status_flag_no_collide, !enable);
-		}
+		if (!u || !u->sprite || unit_is_disabled(u) != enable) return;
+		if (enable) u_unset_status_flag(u, unit_t::status_flag_disabled);
+		set_unit_order(u, get_order_type(enable ? Orders::EnableDoodad : Orders::DisableDoodad));
+	}
+	// a map unit that starts switched off
+	void disable_initial_doodad(unit_t* u) {
+		if (unit_is_disabled(u)) return;
+		u_set_status_flag(u, unit_t::status_flag_disabled);
+		sprite_run_anim(u->sprite, iscript_anims::AlmostBuilt);
+		u_set_status_flag(u, unit_t::status_flag_no_collide);
+		if (unit_is_low_doodad(u)) u->sprite->elevation_level = 1;
+		if (unit_hides_as_trap(u)) hide_trap(u);
 	}
 
 	void set_unit_disabled(unit_t* u) {
@@ -17556,6 +17613,8 @@ struct state_functions {
 		bool speed = false;
 		auto speed_upg = speed_upgrade();
 		if (speed_upg != UpgradeTypes::None && player_has_upgrade(u->owner, speed_upg)) speed = true;
+		if (unit_is(u, UnitTypes::Hero_Devouring_One)) speed = true;
+		if (unit_is(u, UnitTypes::Hero_Torrasque) && !game_st.qol.original_rules) speed = true;
 		if (unit_is(u, UnitTypes::Hero_Hunter_Killer)) speed = true;
 		if (unit_is(u, UnitTypes::Hero_Yggdrasill)) speed = true;
 		if (unit_is(u, UnitTypes::Hero_Fenix_Zealot)) speed = true;
@@ -18069,6 +18128,7 @@ struct state_functions {
 		u->sprite->elevation_level = unit_type->elevation_level;
 		u_set_status_flag(u, unit_t::status_flag_grounded_building, ut_building(u));
 		u_set_status_flag(u, unit_t::status_flag_flying, ut_flyer(u));
+		if (unit_is_special_beacon(u) || unit_is(u, UnitTypes::Special_Floor_Hatch)) u_set_status_flag(u, unit_t::status_flag_no_collide);
 		u_set_status_flag(u, unit_t::status_flag_can_turn, ut_can_turn(u));
 		u_set_status_flag(u, unit_t::status_flag_can_move, ut_can_move(u));
 		u_set_status_flag(u, unit_t::status_flag_ground_unit, !ut_flyer(u));
@@ -18240,18 +18300,18 @@ struct state_functions {
 					unit_t* parent = u->fighter.parent;
 					if (u->fighter.parent) {
 						if (u->fighter.is_outside) {
-							if (unit_is(parent, UnitTypes::Protoss_Carrier)) {
+							if (unit_is_carrier(parent)) {
 								parent->carrier.outside_units.remove(*u);
 								--parent->carrier.outside_count;
-							} else if (unit_is(parent, UnitTypes::Protoss_Reaver)) {
+							} else if (unit_is_reaver(parent)) {
 								parent->reaver.outside_units.remove(*u);
 								--parent->reaver.outside_count;
 							}
 						} else {
-							if (unit_is(parent, UnitTypes::Protoss_Carrier)) {
+							if (unit_is_carrier(parent)) {
 								parent->carrier.inside_units.remove(*u);
 								--parent->carrier.inside_count;
-							} else if (unit_is(parent, UnitTypes::Protoss_Reaver)) {
+							} else if (unit_is_reaver(parent)) {
 								parent->reaver.inside_units.remove(*u);
 								--parent->reaver.inside_count;
 							}
@@ -19122,13 +19182,16 @@ struct state_functions {
 
 	void activate_next_order(unit_t* u) {
 		if (u->order_queue.empty()) return;
-		if ((u_order_not_interruptible(u) || u_iscript_nobrk(u)) && u->order_queue.front().order_type->id != Orders::Die) return;
 		if (u_burrowed(u) && ai_ctrl(u)) { // a computer's burrowed unit unburrows before any other order
 			auto o = u->order_queue.front().order_type->id;
 			bool stay = o == Orders::Die || o == Orders::Unburrowing || o == Orders::Burrowed || o == Orders::ComputerAI || unit_is(u, UnitTypes::Terran_Vulture_Spider_Mine)
 				|| (unit_is(u, UnitTypes::Zerg_Lurker) && (o == Orders::Guard || o == Orders::AttackFixedRange));
-			if (!stay) queue_order_front(u, get_order_type(Orders::Unburrowing), {u->sprite->position, nullptr});
+			if (!stay) {
+				queue_order_front(u, get_order_type(Orders::Unburrowing), {u->sprite->position, nullptr});
+				u_unset_status_flag(u, unit_t::status_flag_order_not_interruptible);
+			}
 		}
+		if ((u_order_not_interruptible(u) || u_iscript_nobrk(u)) && u->order_queue.front().order_type->id != Orders::Die) return;
 		const order_type_t* order_type = u->order_queue.front().order_type;
 		order_target_t target = u->order_queue.front().target;
 		remove_queued_order(u, &u->order_queue.front());
@@ -19428,16 +19491,12 @@ struct state_functions {
 				}
 			}
 		}
-		if (unit_is_trap(u)) {
-			u_set_status_flag(u, unit_t::status_flag_cloaked);
-			u_set_status_flag(u, unit_t::status_flag_requires_detector);
-			u->detected_flags = 0x80000000;
-			u->secondary_order_timer = 0;
-		}
+		if (unit_hides_as_trap(u)) hide_trap(u);
 		if (st.players[u->owner].controller == player_t::controller_rescue_passive) {
 			set_unit_order(u, get_order_type(Orders::RescuePassive));
 		} else {
-			if (st.players[u->owner].controller == player_t::controller_neutral) set_unit_order(u, get_order_type(Orders::Neutral));
+			if (ut_powerup(u)) set_unit_order(u, u->unit_type->return_to_idle);
+			else if (st.players[u->owner].controller == player_t::controller_neutral) set_unit_order(u, get_order_type(Orders::Neutral));
 			else if (st.players[u->owner].controller == player_t::controller_computer_game) set_unit_order(u, u->unit_type->computer_ai_idle);
 			else set_unit_order(u, u->unit_type->human_ai_idle);
 		}
@@ -21361,10 +21420,19 @@ struct state_functions {
 		});
 	}
 
+	// a named player's values count whether its slot plays or not, "All Players" includes 9-12
+	auto trigger_value_players(int owner, int player, bool set = false) const {
+		return make_filter_range(all_player_slots, [this, owner, player, set](int n) {
+			if (player >= 0 && player < 8) return n == player;
+			if (player == 17 && n >= 8) return !set;
+			return trigger_players_pred(owner, player, n);
+		});
+	}
+
 	template<typename T>
 	int trigger_command_count(const T& count_obj, int owner, int player, int unit_id, bool completed_units) const {
 		int r = 0;
-		for (int p : trigger_players(owner, player)) {
+		for (int p : trigger_value_players(owner, player)) {
 			if (completed_units) {
 				if (unit_id == 229) r += count_obj.completed_non_building_counts[p] + count_obj.completed_building_counts[p];
 				else if (unit_id == 230) r += count_obj.completed_non_building_counts[p];
@@ -21464,7 +21532,7 @@ struct state_functions {
 	// 231 buildings, 232 factories).
 	int trigger_table_count(const std::array<unit_type_array<int32_t>, 12>& tbl, int owner, int player, int unit_id, bool eud = false) const {
 		int r = 0;
-		for (int p : trigger_players(owner, player)) {
+		for (int p : trigger_value_players(owner, player)) {
 			if (unit_id == 229 || unit_id == 230 || unit_id == 231 || unit_id == 232) {
 				for_each_unit_type_id([&](UnitTypes i) {
 					const unit_type_t* ut = get_unit_type(i);
@@ -22523,13 +22591,13 @@ struct state_functions {
 
 	int trigger_group_resources(int owner, int player, int type) const {
 		int r = 0;
-		for (int p : trigger_players(owner, player)) r += trigger_player_resources(p, type);
+		for (int p : trigger_value_players(owner, player)) r += trigger_player_resources(p, type);
 		return r;
 	}
 
 	int trigger_group_score(int owner, int player, int type) const {
 		int r = 0;
-		for (int p : trigger_players(owner, player)) r += trigger_player_score(p, type);
+		for (int p : trigger_value_players(owner, player)) r += trigger_player_score(p, type);
 		return r;
 	}
 
@@ -23009,7 +23077,7 @@ struct state_functions {
 			return true;
 		case 11: // create unit with properties
 			if (!trigger_loc_ok(a.location)) return true;
-			for (int p : trigger_players(owner, a.group_n)) {
+			for (int p : trigger_value_players(owner, a.group_n, true)) {
 				const unit_type_t* ut = get_unit_type((UnitTypes)a.extra_n);
 				if (unit_is_mineral_field(ut) || unit_is(ut, UnitTypes::Resource_Vespene_Geyser)) p = 11;
 				xy pos = trigger_location_center(a.location);
@@ -23025,7 +23093,7 @@ struct state_functions {
 						auto& prop = game_st.uprp.at(a.group2_n - 1);
 						if (prop.valid_properties & 0x2) set_unit_hp(u, fp8::from_raw((fp8::raw_type)std::max((uint32_t)unit_max_hp(u).raw_value * (uint32_t)prop.hp_percent / 100u, 1u)));
 						if ((prop.valid_properties & 0x4) && u->unit_type->has_shield) u->shield_points = fp8::integer(u->unit_type->shield_points) * (int)prop.shield_percent / 100;
-						if (prop.valid_properties & 0x8) u->energy = unit_max_energy(u) * (int)prop.energy_percent / 100;
+						if (prop.valid_properties & 0x8) u->energy = fp8::integer(unit_max_energy(u).integer_part() * (int)prop.energy_percent / 100);
 						if ((prop.valid_properties & 0x10) && ut_resource(u)) set_unit_resources(u, (int)prop.resources);
 						if ((prop.valid_properties & 0x20) && prop.units_in_hangar) fill_initial_hangar(u, prop.units_in_hangar);
 						// 1.16.1 0x4CD480 also applies cloak, burrow and hallucination (lifted is not done)
@@ -23246,7 +23314,7 @@ struct state_functions {
 			}
 			return true;
 		case 26: // set resources (extra_n: 0 ore, 1 gas, 2 both; num_n: 7/8/9)
-			for (int p : trigger_players(owner, a.group_n)) {
+			for (int p : trigger_value_players(owner, a.group_n, true)) {
 				if (p >= 8) continue;
 				if (a.extra_n == 0 || a.extra_n == 2) {
 					st.current_minerals[p] = trigger_apply_modifier(a.num_n, st.current_minerals[p], a.group2_n);
@@ -23259,7 +23327,7 @@ struct state_functions {
 			}
 			return true;
 		case 27: // set score (extra_n: score type; num_n: 7/8/9)
-			for (int p : trigger_players(owner, a.group_n)) {
+			for (int p : trigger_value_players(owner, a.group_n, true)) {
 				if (p >= 12) continue;
 				auto apply = [&](std::array<int32_t, 12>& arr) {
 					arr[p] = trigger_apply_modifier(a.num_n, arr[p], a.group2_n);
@@ -23333,13 +23401,10 @@ struct state_functions {
 			if (trigger_loc_ok(a.group2_n)) {
 				xy dest = trigger_location_center(a.group2_n);
 				trigger_for_units(owner, a.group_n, a.location, a.extra_n, a.num_n, [&](unit_t* u) {
-					if (ut_building(u) && !u_flying(u)) {
+					if (u_grounded_building(u)) {
 						// Grounded buildings are teleported as-is (BW behavior).
 						move_unit(u, dest);
-					} else {
-						auto r = find_unit_placement(u, dest, false);
-						move_unit(u, r.first ? r.second : dest);
-					}
+					} else trigger_place_unit(u, dest);
 				});
 			}
 			return true;
@@ -23421,7 +23486,7 @@ struct state_functions {
 				});
 				return true;
 			}
-			for (int p : trigger_players(owner, a.group_n)) {
+			for (int p : trigger_value_players(owner, a.group_n, true)) {
 				if (p >= 12) continue;
 				if (a.extra_n < 228 || is_ext_unit_type((UnitTypes)a.extra_n)) {
 					auto& v = st.unit_deaths[p][(UnitTypes)a.extra_n];
@@ -23453,7 +23518,7 @@ struct state_functions {
 			return true;
 		case 50: // modify unit energy (group2_n: percent)
 			trigger_for_units(owner, a.group_n, a.location, a.extra_n, a.num_n, [&](unit_t* u) {
-				if (ut_has_energy(u)) u->energy = unit_max_energy(u) * (int)a.group2_n / 100;
+				if (ut_has_energy(u)) u->energy = fp8::integer(unit_max_energy(u).integer_part() * (int)a.group2_n / 100);
 			});
 			return true;
 		case 51: // modify unit shield points (group2_n: percent)
@@ -23518,7 +23583,7 @@ struct state_functions {
 			return true;
 		case 44: // create unit
 			if (!trigger_loc_ok(a.location)) return true;
-			for (int p : trigger_players(owner, a.group_n)) {
+			for (int p : trigger_value_players(owner, a.group_n, true)) {
 				const unit_type_t* ut = get_unit_type((UnitTypes)a.extra_n);
 				if (unit_is_mineral_field(ut) || unit_is(ut, UnitTypes::Resource_Vespene_Geyser)) p = 11;
 				auto& loc = st.locations.at(a.location - 1);
@@ -24182,6 +24247,24 @@ struct state_functions {
 				ai_guard_new(owner, (int)args[0], at);
 				break;
 			}
+			case 0x3b: // get_oldpeons (count)
+				if (ai.campaign) for (size_t t = 0; t != ai.towns.size(); ++t) {
+					if (ai.towns[t] != th.town || (!ai.town_info[t].founded && !ai.town_info[t].base)) continue;
+					ai_town_pull_worker(owner, (int)t + 1, (int)args[0]);
+					break;
+				}
+				break;
+			case 0x3f: // guard_resources (unit): a post at every free base without a guard near it
+				if (!ai_guards_on(owner) || !st.ai_bases_ready) break;
+				for (size_t b = 1; b <= st.ai_base_count; ++b) {
+					if (st.ai_bases[b].f7 & 3) continue;
+					xy at(st.ai_bases[b].x, st.ai_bases[b].y);
+					bool held = false;
+					for (auto& g : st.ai_guards[owner]) if (g.type != 0xffff && xy_length(g.home - at) <= 0x120) held = true;
+					if (!held) ai_guard_new(owner, (int)args[0], at);
+				}
+				break;
+			case 0x4a: break; // scout_with: 1.16.1 reads the unit and does nothing
 			// v0.81: defense lists. Argument order (count, unit) is not a
 			// guess -- define_max(10, 65) decodes as "at most 10 Zealots",
 			// which only reads correctly this way round.
@@ -25008,7 +25091,7 @@ struct state_functions {
 	// guarded; a campaign AI guards only grounded buildings except the ids listed. INFERENCE:
 	// we have no AI town objects, so this runs at unit creation and at start_town.
 	// `town`: the founding town; a unit made later joins the town of the nearest building that has one (its maker's).
-	void ai_region_register_unit(const unit_t* u, const xy* town = nullptr) {
+	void ai_region_register_unit(unit_t* u, const xy* town = nullptr) {
 		int owner = u->owner;
 		if (owner < 0 || owner >= 8) return;
 		auto& ai = st.ai_players[owner];
@@ -25018,6 +25101,10 @@ struct state_functions {
 		if (u->index < 1700) ai.town_units[u->index] = town ? ai_town_id(ai, *town) : ai_nearest_town_id(u);
 		if (ut_worker(u)) return;
 		if (ai.campaign) {
+			if (unit_is_hatchery(u) && u_completed(u)) {
+				set_unit_order(u, get_order_type(Orders::ComputerAI));
+				set_secondary_order(u, get_order_type(Orders::SpreadCreep));
+			}
 			if (!u_grounded_building(u)) return;
 			if (type == 0x7c || type == 0x7d || type == 0x8f || type == 0x90 || type == 0x92 || type == 0x9c || type == 0xa2) return;
 		}
@@ -25223,12 +25310,14 @@ struct state_functions {
 
 	// a worker of another town with a hall and more than one worker (more than its limit when this town has
 	// some already) joins the town, unless it is at work on a building or inside its resource.
-	void ai_town_pull_worker(int p, int town) {
+	void ai_town_pull_worker(int p, int town, int count = 1) {
 		auto& ai = st.ai_players[p];
 		auto& t = ai.town_info[(size_t)town - 1];
 		if (t.under_attack) return;
 		int have = ai_town_workers(p, town);
 		if (have && have >= t.worker_limit) return;
+		if (have) count = std::min(count, t.worker_limit - have);
+		if (count <= 0) return;
 		for (int d = 1; d <= (int)ai.towns.size(); ++d) {
 			if (d == town) continue;
 			int n = ai_town_workers(p, d);
@@ -25242,7 +25331,7 @@ struct state_functions {
 				}
 				ai.town_units[u->index] = (uint8_t)town;
 				if (ai_town_has_hall(p, town)) ai_town_mine(u, ai.towns[(size_t)town - 1]);
-				return;
+				if (!--count) return;
 			}
 		}
 	}
@@ -25797,7 +25886,7 @@ struct state_functions {
 	int ai_ctrl(const unit_t* u) const {
 		if (!ai_guards_on(u->owner) || ut_turret(u) || unit_is_fighter(u)) return 0;
 		auto* self = const_cast<state_functions*>(this);
-		if (ut_building(u)) return u_completed(u) ? 3 : 0;
+		if (ut_building(u)) return u_completed(u) && u->index < 1700 && st.ai_players[u->owner].town_units[u->index] ? 3 : 0;
 		if (self->ai_guard_of(u)) return 1;
 		if (self->ai_region_guard_of(u)) return 4;
 		if (unit_is(u, UnitTypes::Zerg_Overlord)) return 3;
@@ -25816,6 +25905,10 @@ struct state_functions {
 			if (!c || c == ghost || unit_is(c, UnitTypes::Terran_Nuclear_Silo)) return n;
 		}
 		return nullptr;
+	}
+	// A walker leaves alone a target it could not reach before
+	bool ai_rejects_chase(const unit_t* u, const unit_t* t) const {
+		return (t->status_flags & unit_t::status_flag_ai_unreachable) && ai_guards_on(u->owner) && !u_flying(u) && !ai_region_target_in_range(u, t);
 	}
 	// 800 life of enemy buildings and workers within 192 pixels, or one detector building or Sunken Colony
 	bool ai_nuke_worth(const unit_t* ghost, const unit_t* at) {
@@ -25866,7 +25959,10 @@ struct state_functions {
 		if (ai_region_target_in_range(u, b)) return b;
 		return units_distance(unit_main_unit(u), a) <= units_distance(unit_main_unit(u), b) ? a : b;
 	}
-	// The best ground (flag 1) or air target around the unit's region.
+	bool ai_unit_within(const unit_t* u, int distance, xy pos) const {
+		return xy_length(to_xy_fp8(pos) - u->exact_position).integer_part() <= distance;
+	}
+	// the best ground (flag 1) or air target around the unit's region.
 	unit_t* ai_target_near(const unit_t* u, int flag) {
 		if (auto* r = ai_region_guard_of(u)) return ai_region_unit(flag ? r->enemy_ground : r->enemy_air);
 		int home = ai_region_id_at(u->sprite->position);
@@ -25882,7 +25978,7 @@ struct state_functions {
 			if (ai_region_critter_id((int)t->unit_type->id) || !ai_region_target_ok(u->owner, t) || !ai_target_usable(u, t)) continue;
 			int at = ai_region_id_at(t->sprite->position);
 			if (g) {
-				if (at != post && (xy_length(t->sprite->position - g->home) > 0xc0 || xy_length(u->sprite->position - g->home) > 0xc0)) continue;
+				if (at != post && (!ai_unit_within(t, 0xc0, g->home) || !ai_unit_within(u, 0xc0, g->home))) continue;
 			} else if (at != home && units_distance(u, t) > 288) continue;
 			int score = ai_region_score(t, flag);
 			if (unit_is(u, UnitTypes::Terran_Wraith) && ut_detector(t) && u_can_move(t)) score += 1000;
@@ -25894,7 +25990,7 @@ struct state_functions {
 		auto* g = ai_guard_of(u);
 		if (!g || u->auto_target_unit) return false;
 		if (unit_race(u) == race_t::terran && ut_mechanical(u) && u->hp != u->unit_type->hitpoints) return false;
-		if (ai_region_id_at(g->home) == ai_region_id_at(u->sprite->position) || xy_length(g->home - u->sprite->position) <= 0xc0) return false;
+		if (ai_region_id_at(g->home) == ai_region_id_at(u->sprite->position) || ai_unit_within(u, 0xc0, g->home)) return false;
 		if (u->order_target.unit && ai_region_target_in_range(u, u->order_target.unit)) return false;
 		if (!u->order_queue.empty() && u->order_queue.front().order_type->id == Orders::Patrol) return false;
 		if (go) set_unit_order(u, get_order_type(Orders::ComputerReturn), g->home);
@@ -26423,6 +26519,13 @@ struct state_functions {
 		}
 		set_unit_order(u, get_order_type(Orders::ComputerAI));
 	}
+	bool ai_battery_serves(const unit_t* b, const unit_t* t) const {
+		if (!t->unit_type->has_shield || !u_completed(t) || !u_can_move(t) || u_grounded_building(t) || unit_race(t) != race_t::protoss) return false;
+		if (t->shield_points >= fp8::integer(t->unit_type->shield_points) || !u_completed(b) || unit_is_disabled(b) || unit_is_fighter(t)) return false;
+		if (!ai_ctrl(t)) return true;
+		if (t->order_type->id == Orders::RechargeShieldsUnit || t->order_type->id == Orders::Pickup4) return false;
+		return t->order_queue.empty() || t->order_queue.front().order_type->id != Orders::RechargeShieldsUnit;
+	}
 	// true when the unit was given something to do.
 	bool ai_unit_step(unit_t* u, int c) {
 		switch ((int)u->unit_type->id) {
@@ -26461,6 +26564,17 @@ struct state_functions {
 			}
 			return false;
 		}
+		case 0x7c: case 0x90: case 0x92: case 0xa2:
+			set_unit_order(u, get_order_type(Orders::TowerGuard));
+			return true;
+		case 0xac: // Shield Battery: the first unit of the player that is short of shields and out of the fight
+			if (u->energy < fp8::integer(50)) return false;
+			for (unit_t* t : ptr(st.player_units[u->owner])) {
+				if (!ai_battery_serves(u, t) || t->auto_target_unit || ai_region_guard_busy(t) || t->shield_points.integer_part() > 40) continue;
+				set_unit_order(u, get_order_type(Orders::RechargeShieldsBattery), t->sprite->position);
+				return false;
+			}
+			return false;
 		default:
 			return false;
 		}
@@ -26506,6 +26620,10 @@ struct state_functions {
 	void order_ComputerAI(unit_t* u) {
 		if (u->main_order_timer) return;
 		u->main_order_timer = 15;
+		if (unit_is(u, UnitTypes::Zerg_Larva)) {
+			order_Larva(u);
+			if (unit_dying(u)) return;
+		}
 		int c = ai_ctrl(u);
 		if (unit_is(u, UnitTypes::Terran_Medic)) {
 			auto* r = ai_region_guard_of(u);
@@ -26520,6 +26638,9 @@ struct state_functions {
 			u->main_order_timer = 3;
 		} else if (c == 3 && unit_is(u, UnitTypes::Zerg_Overlord)) {
 			if (unit_is_at_move_target(u)) ai_walk(u, ai_patrol_point(u));
+			u->main_order_timer = 45;
+			return;
+		} else if (c == 3) { // the production of a building runs with the player's requests
 			u->main_order_timer = 45;
 			return;
 		} else set_unit_order(u, u->unit_type->computer_ai_idle);
@@ -26675,8 +26796,8 @@ struct state_functions {
 		return sum;
 	}
 
-	// 0x43ADA0: nearby own units react to the attack. INFERENCE: BW tests the town position of a
-	// type-1 control block; a building's own position stands in for it.
+	// nearby own units react to the attack. INFERENCE (melee only): a building's own position stands in for
+	// the post of a guard.
 	void ai_region_alert_neighbours(unit_t* victim, unit_t* A, bool guard_only) {
 		bool campaign = st.ai_players[victim->owner].campaign;
 		int R = ut_building(victim) ? (campaign ? 0x120 : 0x240) : (campaign ? 0x60 : 0x120);
@@ -26694,7 +26815,11 @@ struct state_functions {
 				if (!ai_region_guard_busy(n)) continue;
 				ai_region_unit_attacked(n, A, false, true);
 			}
-			if (ut_building(n) && !ai_region_guard_of(n)) {
+			if (auto* g = ai_guards_on(n->owner) ? ai_guard_of(n) : nullptr) { // a guard answers only near its post
+				const unit_t* wu = unit_attacking_unit(n);
+				const weapon_type_t* w = u_flying(n) ? unit_air_weapon(wu) : unit_ground_weapon(wu);
+				if (!w || xy_length(g->home - A->sprite->position) > weapon_max_range(wu, w) + 0xc0) continue;
+			} else if (!campaign && ut_building(n) && !ai_region_guard_of(n)) {
 				const unit_t* base = n->subunit && ut_turret(n->subunit) ? n->subunit : n;
 				const weapon_type_t* w = u_flying(A) ? unit_air_weapon(base) : unit_ground_weapon(base);
 				if (!w) continue;
@@ -31885,8 +32010,26 @@ struct game_load_functions : state_functions {
 		if (index >= game_st.map_strings.size()) return "<invalid string index>";
 		const a_string& str = game_st.map_strings[index];
 		a_string kn;
-		if (korean::korean_locale_to_utf8(str, kn)) return kn;
+		if (!game_st.map_strings_utf8 && korean::korean_locale_to_utf8(str, kn)) return kn;
 		return str;
+	}
+
+	// A map saved in UTF-8 (SC:R): every string is valid and there are enough letters outside ASCII that
+	// text in an old code page could not pass by chance.
+	void detect_utf8_strings() {
+		size_t letters = 0;
+		game_st.map_strings_utf8 = false;
+		for (const a_string& s : game_st.map_strings) {
+			for (size_t i = 0; i != s.size();) {
+				const uint8_t c = (uint8_t)s[i++];
+				if (c < 0x80) continue;
+				int n = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : 0;
+				if (!n) return;
+				for (; n; --n, ++i) if (i == s.size() || ((uint8_t)s[i] & 0xc0) != 0x80) return;
+				++letters;
+			}
+		}
+		game_st.map_strings_utf8 = letters >= 8;
 	}
 
 	struct tag_t {
@@ -32022,6 +32165,7 @@ struct game_load_functions : state_functions {
 					game_st.map_strings[i] = "<invalid string offset>";
 				}
 			}
+			detect_utf8_strings();
 		};
 		// SC:R "extended" string table (Remastered 1.21+ map format): identical to
 		// "STR " but the count and every offset are 32-bit instead of 16-bit, so it
@@ -32051,6 +32195,7 @@ struct game_load_functions : state_functions {
 					game_st.map_strings[i] = "<invalid string offset>";
 				}
 			}
+			detect_utf8_strings();
 		};
 		tag_funcs["SPRP"] = [&](data_reader_le r) {
 			game_st.scenario_name = get_map_string(r.get<uint16_t>());
@@ -32146,13 +32291,8 @@ struct game_load_functions : state_functions {
 					if (owner >= 12) continue;   // protected maps: no such player (would index past player_units)
 					if (use_map_settings || owner == 11) {
 						unit_t* tu = create_initial_unit(get_unit_type(unit_type), xy(x, y), owner);
-						// v0.83.002: flag 0x80 means "this unit starts disabled".
-						// It used to throw, aborting the whole map load -- The
-						// Jacobs Installation, The Amerigo, protoss06 and
-						// expterran07 all died right here, and all four are door
-						// maps. Starting disabled is the normal state for a door;
-						// trigger action 42 is what opens it.
-						if (tu && (flags & 0x80)) set_unit_doodad_state(tu, false);
+						// flag 0x80: starts switched off (an open door, a dead trap)
+						if (tu && (flags & 0x80)) disable_initial_doodad(tu);
 					}
 				}
 			}
@@ -32418,7 +32558,7 @@ struct game_load_functions : state_functions {
 					set_unit_hp(u, fp8::truncate(tmp));
 				}
 				if (valid_properties & 0x4) set_unit_shield_points(u, fp8::integer(u->unit_type->shield_points * shield_percent / 100));
-				if (valid_properties & 0x8) set_unit_energy(u, unit_max_energy(u) * energy_percent / 100);
+				if (valid_properties & 0x8) set_unit_energy(u, fp8::integer(unit_max_energy(u).integer_part() * energy_percent / 100));
 				if (valid_properties & 0x10) set_unit_resources(u, resources);
 
 				if (valid_flags & 8 && flags & 8) {

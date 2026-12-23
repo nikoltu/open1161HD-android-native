@@ -5260,6 +5260,39 @@ public class SetupActivity extends Activity {
     }
 
     // A boolean pref with an explanatory second line.
+    // Mission texts and speech in the languages the SC:R install holds; the engine lists them in
+    // casc-languages.txt at every start (id, has texts, has speech).
+    private void campaignLanguageRows(LinearLayout root) {
+        final List<String> ids = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        ids.add("");
+        names.add(S.t("Originali"));
+        boolean speech = false;
+        File f = new File(getFilesDir(), "casc-languages.txt");
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                String[] p = line.trim().split(" ");
+                if (p.length != 3 || p[0].length() != 4) continue;
+                Locale l = new Locale(p[0].substring(0, 2), p[0].substring(2));
+                String n = l.getDisplayLanguage(l);
+                if (n.isEmpty()) continue;
+                n = n.substring(0, 1).toUpperCase(l) + n.substring(1);
+                if (p[0].equals("esMX") || p[0].equals("zhTW") || p[0].equals("zhCN")) n += " (" + p[0].substring(2) + ")";
+                ids.add(p[0]);
+                names.add(p[0].equals("enUS") ? "English (SC:R)" : n);
+                speech |= "1".equals(p[2]);
+            }
+        } catch (java.io.IOException e) { /* no game started with SC:R files yet */ }
+        String hint = ids.size() > 2 ? S.t("Misijų tekstai iš jūsų SC:R failų.")
+                : S.t("Misijų tekstai iš jūsų SC:R failų. Kitas kalbas įdiekite Battle.net programoje, tada perkelkite SC:R failus iš naujo.");
+        if (ids.size() == 1) hint = S.t("Kalbos atsiras paleidus žaidimą su SC:R failais.");
+        setSegments(root, S.t("Kampanijų kalba"), hint, names.toArray(new String[0]),
+                Math.max(0, ids.indexOf(prefs().getString("campaignLang", ""))),
+                idx -> prefs().edit().putString("campaignLang", ids.get(idx)).apply());
+        if (speech) setSwitch(root, S.t("Kampanijų balsai ta pačia kalba"), "campaignSpeech",
+                S.t("Misijų ir vienetų balsai pasirinkta kampanijos kalba."), true);
+    }
+
     private void setSwitch(LinearLayout root, String label, final String key, String hint, boolean def) {
         LinearLayout row = setRow(label, hint);
         final View sw = kit.toggle(prefs().getBoolean(key, def), on -> {
@@ -5406,7 +5439,7 @@ public class SetupActivity extends Activity {
                             .remove("gfxTier").remove("emissiveGlow").remove("shadowSoft").remove("bloomLevel")
                             .remove("sharpenFilter").remove("sharpenLevel").remove("gradeLevel")
                             .remove("sunShadow").remove("sunShadowLen").remove("sunShadowSign")
-                            .remove("pointLights").remove("lightStrength").remove("scrFont").remove("hdWater").remove("hdFoliage").remove("hdRelief")
+                            .remove("pointLights").remove("lightStrength").remove("scrFont").remove("cineSubtitles").remove("campaignLang").remove("campaignSpeech").remove("hdWater").remove("hdFoliage").remove("hdRelief")
                             // interface controls
                             .remove("showFps").remove("showApm").remove("healthBarsAlways").remove("cameraSpeed")
                             .remove("resourceCounts").remove("showSaturation").remove("showZoomButtons").remove("equipGrey")
@@ -5492,6 +5525,9 @@ public class SetupActivity extends Activity {
                 S.t("Per stipriai — triukšmas ir aureolės aplink kraštus."), "sharpenLevel", 35, 100);
         setSlider(gfx, S.t("Kinematinis atspalvis"),
                 S.t("Kontrastas, sodrumas, šiluma. 0 = išjungta."), "gradeLevel", 0, 100);
+        if (scr)
+            setSwitch(gfx, S.t("Vaizdo įrašų titrai"), "cineSubtitles",
+                    S.t("Angliški titrai kampanijų vaizdo įrašuose, iš StarCraft: Remastered failų."), true);
         if (scr)
             setSwitch(gfx, S.t("Animuotas vanduo"), "hdWater",
                     S.t("Vanduo raibuliuoja ir blizga kaip SC:R. Tik HD2 ir FULL HD."), true);
@@ -5597,6 +5633,7 @@ public class SetupActivity extends Activity {
             restoreTab = TAB_NUSTATYMAI;
             recreate();
         });
+        if (scr) campaignLanguageRows(ifc);
         setSwitch(ifc, S.t("Rodyti resursų kiekį žemėlapyje"), "resourceCounts", S.t("Virš mineralų ir dujų rodomas likutis."), true);
         setSwitch(ifc, S.t("Rodyti saturaciją"), "showSaturation", S.t("Kiek darbininkų dirba prie mineralų klasterio ir prie dujų."), true);
         setSwitch(ifc, S.t("Rodyti FPS"), "showFps", S.t("Kadrai per sekundę viršutiniame kairiajame kampe."), true);
