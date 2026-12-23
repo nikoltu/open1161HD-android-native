@@ -50,7 +50,7 @@ namespace bwgame {
 namespace savegame {
 
 static const uint32_t magic = 0x57424f21;   // "!OBW"
-static const uint32_t format_version = 16; // 16: free unit slots keep their bytes, 15: running trigger as index, 14: dropship transport state, trigger pause/cp state, worker_rally, 13: unit map_placed, 2: AI region records, 3: AI region attack frame, 4: guard lists + reach cache, 5: region requests + slot tags, 6: attack state, 7: town goal table, 8: AI request budget, 9: AI train hint, goal classes, default build, 10: base location table, 11: AI attack and elapsed times in seconds, 12: AI thread kill flags, gencmd location, transports_off, creep bit
+static const uint32_t format_version = 17; // 17: AI guard posts, 16: free unit slots keep their bytes, 15: running trigger as index, 14: dropship transport state, trigger pause/cp state, worker_rally, 13: unit map_placed, 2: AI region records, 3: AI region attack frame, 4: guard lists + reach cache, 5: region requests + slot tags, 6: attack state, 7: town goal table, 8: AI request budget, 9: AI train hint, goal classes, default build, 10: base location table, 11: AI attack and elapsed times in seconds, 12: AI thread kill flags, gencmd location, transports_off, creep bit
 
 // --- visitors --------------------------------------------------------
 
@@ -327,16 +327,10 @@ void visit_copyable(state& st, V& v) {
 		field(v, ai.tech_goals);
 		field(v, ai.max_counts);
 		field(v, ai.max_force);
-		field(v, ai.defense_units);
 		field(v, ai.campaign);
-		field(v, ai.garrison);
-		field(v, ai.wave);
-		field(v, ai.wave_gather);
-		field(v, ai.wave_target);
-		field(v, ai.wave_deadline);
-		field(v, ai.wave_order);
-		field(v, ai.wave_order_deadline);
-		field(v, ai.garrison_bunkers);
+		field(v, ai.town_units);
+		field(v, ai.towns);
+		field(v, ai.town_info);
 		field(v, ai.attack_targets);
 		field(v, ai.attack_target_rr);
 		field(v, ai.last_attack_frame);
@@ -345,7 +339,7 @@ void visit_copyable(state& st, V& v) {
 		field(v, ai.region_counter);
 		field(v, ai.region_busy);
 		field(v, ai.requests);
-		field(v, ai.defense_build);
+		for (auto& l : ai.defense_lists) field(v, l);
 		field(v, ai.attack_wanted);
 		field(v, ai.attack_region);
 		field(v, ai.attack_frame);
@@ -358,19 +352,22 @@ void visit_copyable(state& st, V& v) {
 		field(v, ai.budget_min);
 		field(v, ai.budget_gas);
 		field(v, ai.budget_sup);
+		field(v, ai.demand_min);
+		field(v, ai.demand_gas);
 		field(v, ai.place_fail);
 		field(v, ai.train_hint);
 		field(v, ai.default_build_off);
 		field(v, ai.gencmd_area);
 		field(v, ai.transports_off);
+		field(v, ai.nuke_rate);
+		field(v, ai.last_nuke);
+		field(v, ai.spell_wait);
+		field(v, ai.want_detector);
 		field(v, ai.creep_flag);
-		field(v, ai.transport_phase);
-		field(v, ai.transport_ship);
-		field(v, ai.transport_target);
-		field(v, ai.transport_since);
 	}
 	field(v, st.ai_slots);
 	for (auto& rs : st.ai_regions) field(v, rs);
+	for (auto& gs : st.ai_guards) field(v, gs);
 	field(v, st.ai_region_cursor_player);
 	field(v, st.ai_region_cursor_region);
 	for (auto& rr : st.ai_reach) field(v, rr);
@@ -381,6 +378,8 @@ void visit_copyable(state& st, V& v) {
 	field(v, st.ai_bases_ready);
 	field(v, st.ai_base_count);
 	field(v, st.ai_bases);
+	field(v, st.ai_base_wait);
+	field(v, st.ai_res_base);
 	// Only a map with a script has this, so a classic save stays byte-identical.
 	if (st.game && st.game->oescript.loaded) field(v, st.oes);
 	// Only a game with Extended heroes has this.

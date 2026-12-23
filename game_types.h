@@ -568,6 +568,7 @@ struct unit_t: flingy_t {
 		status_flag_burrowed = 0x10,
 		status_flag_in_bunker = 0x20,
 		status_flag_loaded = 0x40,
+		status_flag_ai_unreachable = 0x80,
 		
 		status_flag_requires_detector = 0x100,
 		status_flag_cloaked = 0x200,
@@ -637,6 +638,7 @@ struct unit_t: flingy_t {
 	int last_attacking_player;
 	int secondary_order_timer;
 	int user_action_flags;
+	uint8_t ai_claims;  // 1.16.1 unit +0x92: AI spells on their way to this unit
 	int cloak_counter;
 	int movement_state;
 	static_vector<const unit_type_t*, 5> build_queue;

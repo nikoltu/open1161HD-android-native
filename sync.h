@@ -497,7 +497,7 @@ struct sync_functions: action_functions {
 		sync_state& sync_st;
 		syncer_t(sync_functions& funcs, server_T& server) : funcs(funcs), server(server), st(funcs.st), sync_st(funcs.sync_st) {}
 
-		const uint32_t greeting_value = 0x39e2506a; // LAN v2: host-released turns
+		const uint32_t greeting_value = 0x39e2506b; // LAN v3: the computer AI of 1.1.7; versions must match
 
 		void send(const uint8_t* data, size_t size, const void* h = nullptr) {
 			if (size == 0) error("attempt to send no data");
@@ -1017,6 +1017,7 @@ struct sync_functions: action_functions {
 				if (!client->has_greeted) {
 					auto v = r.get<uint32_t>();
 					if (v != greeting_value) {
+						if (!sync_st.lobby_host && !sync_st.game_started) sync_st.lobby_refused = true;
 						kill_client(client);
 					} else client->has_greeted = true;
 					return;

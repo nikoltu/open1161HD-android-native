@@ -1489,6 +1489,8 @@ struct mpq_archive_reader {
 
 	// Decoy entries of protected maps name blocks that lie past the end of the file.
 	bool block_in_archive(const block_table_entry& be) const {
+		// 0xffffffff on a compressed file: length unknown (protected maps); the reader stops at the archive end.
+		if (be.compressed_size == 0xffffffff && be.flags & 0x300) return be.data_offset <= archive_end;
 		return be.data_offset <= archive_end && be.compressed_size <= archive_end - be.data_offset;
 	}
 
